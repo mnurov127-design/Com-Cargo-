@@ -3,6 +3,13 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#14213d">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Com Cargo">
+<link rel="icon" href="/icons/com-cargo.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="/icons/com-cargo.svg">
 <title>Com Cargo — магазин</title>
 <style>
   * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
@@ -6152,5 +6159,14 @@ updateCartUI();
 
 
 
+<script>
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", function () {
+    navigator.serviceWorker.register("/service-worker.js").catch(function (error) {
+      console.warn("Com Cargo app setup:", error);
+    });
+  });
+}
+</script>
 </body>
 </html>
