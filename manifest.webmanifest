@@ -1,0 +1,19 @@
+{
+  "id": "/",
+  "name": "Com Cargo",
+  "short_name": "Com Cargo",
+  "description": "Интернет-магазин Com Cargo",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#14213d",
+  "icons": [
+    {
+      "src": "/icons/com-cargo.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}
