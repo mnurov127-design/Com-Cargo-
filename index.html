@@ -1185,6 +1185,35 @@ window.ccSupabase = (window.supabase && window.supabase.createClient &&
   : null;
 </script>
 <script>
+/* Com Cargo: ранняя диагностика ошибок JavaScript */
+(function () {
+  function report(message, source, line, column) {
+    try {
+      var box = document.getElementById('__ccRuntimeError');
+      if (!box) {
+        box = document.createElement('div');
+        box.id = '__ccRuntimeError';
+        box.style.cssText = 'position:fixed;left:8px;right:8px;bottom:8px;z-index:2147483647;background:#7f1d1d;color:#fff;padding:12px;border-radius:10px;font:13px/1.4 Arial,sans-serif;white-space:pre-wrap;overflow-wrap:anywhere;max-height:35vh;overflow:auto;box-shadow:0 3px 18px rgba(0,0,0,.35)';
+        (document.body || document.documentElement).appendChild(box);
+      }
+      box.textContent = 'Ошибка JavaScript Com Cargo:\n' + String(message || 'Неизвестная ошибка') +
+        (source ? '\nФайл: ' + source : '') +
+        (line ? '\nСтрока: ' + line + (column ? ', столбец: ' + column : '') : '');
+    } catch (_) {}
+  }
+  window.addEventListener('error', function (event) {
+    if (event && (event.message || event.error || event.filename)) {
+      report(event.message || (event.error && event.error.message), event.filename, event.lineno, event.colno);
+    }
+  }, true);
+  window.addEventListener('unhandledrejection', function (event) {
+    var reason = event && event.reason;
+    report('Необработанная ошибка Promise: ' + (reason && reason.message ? reason.message : String(reason || 'неизвестно')));
+  });
+})();
+</script>
+
+<script>
 const SOM = 1; // цены сразу в сомони (с)
 
 const CATEGORIES = [
