@@ -1003,6 +1003,13 @@ img.pimg { max-height:none !important; }
           <div id="profBonusBalance" style="font-size:22px;font-weight:800;color:#ff5000;line-height:1.2;">0,00 с</div>
         </div>
       </div>
+      <div style="display:flex;align-items:center;gap:12px;background:linear-gradient(135deg,#f6ecfd,#fff);border:1.5px solid #e3c8f5;border-radius:16px;padding:14px 16px;margin-bottom:10px;">
+        <div style="width:46px;height:46px;border-radius:50%;background:linear-gradient(135deg,#9c27b0,#7b1fa2);display:flex;align-items:center;justify-content:center;font-size:22px;flex:none;box-shadow:0 4px 10px rgba(123,31,162,.25);">🔢</div>
+        <div style="flex:1;min-width:0;">
+          <div style="font-size:11px;font-weight:800;color:#999;letter-spacing:.4px;text-transform:uppercase;">Мой уникальный код</div>
+          <div id="profUniqueCode" style="font-size:22px;font-weight:800;color:#7b1fa2;line-height:1.2;">—</div>
+        </div>
+      </div>
       <div style="font-size:12px;color:#888;line-height:1.5;margin-bottom:16px;padding:10px 12px;background:#f8f8f8;border-radius:10px;">🎁 За каждый заказ от 20 с, оплаченный картой, начисляется <b>+0,50 с</b> бонусами. Копите и оплачивайте бонусами следующие заказы целиком.</div>
       <div class="afield"><label>Имя</label><input type="text" id="profName" placeholder="Как вас зовут?" maxlength="40"></div>
       <div class="afield"><label>Логин</label><input type="text" id="profLogin" placeholder="Латиница, цифры и _" maxlength="32" autocomplete="username"></div>
@@ -2018,39 +2025,36 @@ updateCartUI();
     return session;
   }
 
-  async function loadCloudProducts(){
-    if (!window.ccSupabase) throw new Error('Нет соединения с Supabase.');
-    var result = await window.ccSupabase.from('cc_product_items')
-      .select('legacy_product_id,product_data,updated_at')
-      .order('legacy_product_id', {ascending:true});
-    if (result.error) throw result.error;
+  async function ccProductsApi(path, method, body){
+    var options = {method: method || 'GET', headers: {'Accept':'application/json'}};
+    if (body !== undefined) {
+      var auth = await requireCcAdminSession();
+      if (!auth || !auth.access_token) throw new Error('Не найдена сессия администратора. Войдите снова.');
+      options.headers.Authorization = 'Bearer ' + auth.access_token;
+      options.headers['Content-Type'] = 'application/json';
+      options.body = JSON.stringify(body);
+    }
+    var response = await fetch('/api/products' + (path || ''), options);
+    var payload = {};
+    try { payload = await response.json(); } catch(parseError) {}
+    if (!response.ok) throw new Error(payload.error || ('Ошибка API каталога: HTTP ' + response.status));
+    return payload;
+  }
 
-    // Нормализация каждой строки и защита от дублей: если в таблице несколько
-    // записей с одним legacy_product_id (бывает после повторных сохранений),
-    // берём самую свежую по updated_at — иначе товары могли теряться/дублироваться.
+  async function loadCloudProducts(){
+    var result = await ccProductsApi('', 'GET');
+    var rows = Array.isArray(result.products) ? result.products : [];
     var best = new Map();
-    (result.data || []).forEach(function(row){
-      if (!row) return;
-      var raw = row.product_data;
-      // Иногда product_data может храниться строкой JSON — пробуем распарсить.
-      if (typeof raw === 'string') {
-        try { raw = JSON.parse(raw); } catch(parseErr) { raw = null; }
-      }
+    rows.forEach(function(raw){
       if (!raw || typeof raw !== 'object') return;
       var item = Object.assign({}, raw);
-      var lid = (row.legacy_product_id != null) ? Number(row.legacy_product_id) : null;
-      if (item.id == null && lid != null) item.id = lid;
       item.id = Number(item.id);
-      if (!Number.isFinite(item.id)) return; // без числового id товар не может работать
+      if (!Number.isFinite(item.id)) return;
       if (typeof item.title !== 'string' || !item.title.trim()) item.title = 'Товар #' + item.id;
       item.price = Number(item.price) || 0;
-      var ts = 0;
-      try { ts = Date.parse(row.updated_at) || 0; } catch(eTs) { ts = 0; }
-      var key = String(item.id);
-      var prev = best.get(key);
-      if (!prev || ts >= prev.__ts) { item.__ts = ts; best.set(key, item); }
+      best.set(String(item.id), item);
     });
-    return Array.from(best.values()).map(function(p){ delete p.__ts; return p; });
+    return Array.from(best.values());
   }
 
   function ccIsBase64Image(value){
@@ -2095,41 +2099,12 @@ updateCartUI();
     return { secure_url: result.secure_url, public_id: result.public_id };
   }
 
-  // Удаление товара и его фотографий выполняется только на защищённой стороне Supabase.
-  // API secret Cloudinary никогда не хранится в этом HTML-файле.
+  // Удаление товара выполняется сервером после проверки сессии и UID администратора.
+  // Фото в Cloudinary пока не удаляются; удаление записи товара безопасно.
   async function ccDeleteProductAndImages(productId){
-    await requireCcAdminSession();
-    var db = window.ccSupabase;
     var pid = Number(productId);
     if (!Number.isFinite(pid)) throw new Error('Некорректный ID товара: ' + productId);
-
-    // Шаг 1 (основной): серверная функция — удаляет товар и фото из Cloudinary.
-    // Шаг 2 (резерв): если функция не опубликована/недоступна — удаляем запись
-    // напрямую из таблицы cc_product_items. Так товар гарантированно исчезает
-    // из магазина, а фото в Cloudinary просто остаются неиспользуемыми (не критично).
-    try {
-      var result = await db.functions.invoke('cc-delete-product', {
-        body: { productId: pid }
-      });
-      if (!result.error && result.data && result.data.deleted === true) {
-        return result.data;
-      }
-    } catch (edgeErr) {
-      // Функция недоступна — переходим к прямому удалению из таблицы.
-    }
-
-    var del = await db.from('cc_product_items')
-      .delete()
-      .eq('legacy_product_id', pid)
-      .select('id');
-    if (del.error) {
-      throw new Error('Не удалось удалить товар из базы: ' + del.error.message);
-    }
-    if (!del.data || !del.data.length) {
-      // Записи уже нет — считаем удаление выполненным, чтобы не блокировать админа.
-      return { deleted: true, imagesDeleted: 0, alreadyRemoved: true };
-    }
-    return { deleted: true, imagesDeleted: 0, fallback: true };
+    return await ccProductsApi('?id=' + encodeURIComponent(String(pid)), 'DELETE', {});
   }
 
   async function ccPrepareProductImages(product){
@@ -2180,89 +2155,39 @@ updateCartUI();
     var safeArr = Array.isArray(arr) ? arr : [];
     if (!safeArr.length) throw new Error('Защита от случайной очистки: пустой список товаров не будет записан в базу.');
     await requireCcAdminSession();
-    var db = window.ccSupabase;
-
-    var existing = await db.from('cc_product_items').select('id,legacy_product_id');
-    if (existing.error) throw existing.error;
-    var existingRows = existing.data || [];
     var desiredIds = new Set();
     var prepared = [];
-
-    // Сначала загружаем все новые Base64-фотографии и готовим записи.
-    // Исходные Base64 сохраняются в _ccImageBackup до отдельного подтверждения удаления.
     for (var i = 0; i < safeArr.length; i++) {
       var source = safeArr[i];
       if (!source || source.id == null || !Number.isFinite(Number(source.id))) {
         throw new Error('У одного из товаров отсутствует корректный числовой ID.');
       }
-      var legacyId = Number(source.id);
-      if (desiredIds.has(legacyId)) throw new Error('Обнаружен повторяющийся ID товара: ' + legacyId);
-      desiredIds.add(legacyId);
-      var converted = await ccPrepareProductImages(source);
-      prepared.push({legacy_product_id: legacyId, product_data: converted});
+      var id = Number(source.id);
+      if (desiredIds.has(id)) throw new Error('Обнаружен повторяющийся ID товара: ' + id);
+      desiredIds.add(id);
+      prepared.push(await ccPrepareProductImages(source));
     }
-
-    // Записываем построчно, чтобы не отправлять один слишком большой JSON-пакет.
-    for (var j = 0; j < prepared.length; j++) {
-      var item = prepared[j];
-      var found = existingRows.find(function(row){ return Number(row.legacy_product_id) === item.legacy_product_id; });
-      var write;
-      if (found) {
-        write = await db.from('cc_product_items')
-          .update({product_data:item.product_data, updated_at:new Date().toISOString()})
-          .eq('id', found.id).select('id').single();
-      } else {
-        write = await db.from('cc_product_items')
-          .insert({legacy_product_id:item.legacy_product_id, product_data:item.product_data})
-          .select('id').single();
-      }
-      if (write.error) throw write.error;
-      if (!write.data || !write.data.id) throw new Error('Supabase не подтвердил сохранение товара ID ' + item.legacy_product_id + '.');
-      // Обновляем объект в текущем массиве, чтобы интерфейс использовал Storage URL.
-      var original = safeArr.find(function(p){ return Number(p.id) === item.legacy_product_id; });
+    await ccProductsApi('', 'PUT', {products: prepared});
+    prepared.forEach(function(saved){
+      var original = safeArr.find(function(p){ return Number(p.id) === Number(saved.id); });
       if (original) {
         Object.keys(original).forEach(function(key){ delete original[key]; });
-        Object.assign(original, item.product_data);
+        Object.assign(original, saved);
       }
-    }
-
-    // Удаляем из новой таблицы только товары, которых больше нет в полном локальном списке.
-    // Пустой список выше блокируется, чтобы исключить массовое удаление по ошибке.
-    for (var k = 0; k < existingRows.length; k++) {
-      var row = existingRows[k];
-      if (row.legacy_product_id != null && !desiredIds.has(Number(row.legacy_product_id))) {
-        await ccDeleteProductAndImages(row.legacy_product_id);
-      }
-    }
-
-    var verify = await db.from('cc_product_items').select('legacy_product_id,product_data');
-    if (verify.error) throw verify.error;
-    var verifiedRows = verify.data || [];
-    // Сравниваем по уникальным ID, а не по числу строк: старые дубли в таблице
-    // не должны ломать сохранение новых товаров.
-    var verifiedIds = new Set(verifiedRows.map(function(r){ return Number(r && r.legacy_product_id); }));
-    var missingIds = prepared.filter(function(it){ return !verifiedIds.has(it.legacy_product_id); });
-    if (missingIds.length) {
-      throw new Error('Проверка каталога не прошла: не найдены товары с ID ' + missingIds.map(function(x){ return x.legacy_product_id; }).join(', ') + '.');
-    }
-    var badImageRows = verifiedRows.filter(function(row){
-      var data = row.product_data || {};
-      var candidates = [data.img].concat(Array.isArray(data.images) ? data.images : []);
-      return candidates.some(ccIsBase64Image);
     });
-    if (badImageRows.length) {
-      throw new Error('Проверка фотографий не прошла: в ' + badImageRows.length + ' товарах остались Base64 в активных полях. Резервные копии сохранены.');
-    }
+    var verified = await loadCloudProducts();
+    var verifiedIds = new Set(verified.map(function(p){ return Number(p.id); }));
+    var missingIds = prepared.filter(function(p){ return !verifiedIds.has(Number(p.id)); });
+    if (missingIds.length) throw new Error('Проверка Firestore не прошла: не найдены товары с ID ' + missingIds.map(function(p){ return p.id; }).join(', ') + '.');
+    var badImageRows = verified.filter(function(p){
+      return [p.img].concat(Array.isArray(p.images) ? p.images : []).some(ccIsBase64Image);
+    });
+    if (badImageRows.length) throw new Error('Проверка фотографий не прошла: в активных полях остались Base64-фотографии.');
     window.__ccLocalCatalogSavedAt = Date.now();
     __ccFeedCacheKey = '';
     __ccCategoryFeedCache = Object.create(null);
     try { localStorage.setItem('cc_products', JSON.stringify(safeArr)); }
-    catch(eCache) {
-      try {
-        var lightArr = safeArr.map(function(p){ var c=Object.assign({},p); if(c.images&&c.images.length>1)c.images=c.images.slice(0,1); return c; });
-        localStorage.setItem('cc_products', JSON.stringify(lightArr));
-      } catch(eCache2) { console.warn('[Com Cargo] localStorage недоступен; используется облако.'); }
-    }
+    catch(eCache) { console.warn('[Com Cargo] Не удалось обновить локальный кэш; используется Firestore.'); }
     return true;
   }
 
@@ -2663,6 +2588,7 @@ updateCartUI();
           var prof = profResult.data && profResult.data.data ? profResult.data.data : {};
           prof.__login = user;
           window.__ccUserProfile = prof;
+          try { if (typeof window.__ccEnsureUniqueCode === 'function') { window.__ccEnsureUniqueCode(prof, authUser.id); } } catch(eCode2) {}
           try { localStorage.setItem('cc_user_profile_' + user, JSON.stringify(prof)); } catch(e){}
           if (typeof applyProfileToUI === 'function') applyProfileToUI();
         } catch(profileError) {
@@ -2724,11 +2650,14 @@ updateCartUI();
       if (!result.data.session) throw new Error('Аккаунт создан, но вход не выполнен. Проверьте настройки подтверждения регистрации в Supabase.');
       window.__ccAuthUserId = authUser.id;
       window.__ccIsSupabaseAdmin = false;
-      var profile = { name: name, phone: (document.getElementById('regHint').value || '').trim(), photo: '', __login: login };
+      var __regCode = '';
+      try { __regCode = (typeof window.__ccGenerateCode === 'function') ? await window.__ccGenerateCode() : ''; } catch(eCodeGen) { __regCode = String(Math.floor(10000 + Math.random() * 899999)); }
+      var profile = { name: name, phone: (document.getElementById('regHint').value || '').trim(), photo: '', __login: login, uniqueCode: __regCode };
       var saveProfile = await window.ccSupabase.from('cc_profiles').upsert({ id: authUser.id, data: profile }, { onConflict: 'id' });
       if (saveProfile.error) throw saveProfile.error;
       try { localStorage.setItem('cc_user', login); localStorage.setItem('cc_role', 'user'); localStorage.setItem('cc_user_profile_' + login, JSON.stringify(profile)); } catch(e){}
       window.__ccUserProfile = profile;
+      try { var __pce = document.getElementById('profUniqueCode'); if (__pce) __pce.textContent = profile.uniqueCode || '—'; } catch(e){}
       window.__ccOrders = [];
       window.__ccCustomerOrderSyncReady = true;
       if (err) err.classList.remove('show');
@@ -3233,6 +3162,18 @@ updateCartUI();
   function renderAdminOrders(){
     var el = document.getElementById('adminOrderList');
     if (!el) return;
+    try { if (typeof window.__ccPurgeDelivered === 'function') window.__ccPurgeDelivered(); } catch(e){}
+    try { if (typeof window.__ccRefreshCodeMap === 'function') window.__ccRefreshCodeMap(); } catch(e){}
+    var __cardEl = el.parentElement;
+    if (__cardEl && !document.getElementById('ccOrderSearch')) {
+      var __inp = document.createElement('input');
+      __inp.id = 'ccOrderSearch';
+      __inp.type = 'text';
+      __inp.placeholder = 'Поиск: уникальный код, логин, имя или телефон';
+      __inp.style.cssText = 'width:100%;box-sizing:border-box;border:1.5px solid #e3e3e3;border-radius:10px;padding:10px 12px;font-size:14px;margin-bottom:12px;outline:none;font-family:inherit;';
+      __inp.oninput = function(){ window.__ccAdminOrderSearch = __inp.value; renderAdminOrders(); };
+      __cardEl.insertBefore(__inp, el);
+    }
     var orders = [];
     try {
       if (typeof getOrders === 'function') orders = getOrders();
@@ -3240,6 +3181,15 @@ updateCartUI();
       else orders = JSON.parse(localStorage.getItem('cc_orders') || '[]');
     } catch(e){ orders = []; }
     if (!Array.isArray(orders)) orders = [];
+    var __ccSearchQ = String(window.__ccAdminOrderSearch || '').trim().toLowerCase();
+    if (__ccSearchQ) {
+      orders = orders.filter(function(o){
+        if (!o) return false;
+        var __code = String(o.uniqueCode || (window.__ccUserCodeMap && ((window.__ccUserCodeMap.byLogin[String(o.user || '').trim().toLowerCase()]) || (o.__ccUserId && window.__ccUserCodeMap.byId[String(o.__ccUserId)]))) || '');
+        var hay = (__code + ' ' + (o.user || '') + ' ' + (o.buyerName || '') + ' ' + (o.buyerPhone || '')).toLowerCase();
+        return hay.indexOf(__ccSearchQ) >= 0;
+      });
+    }
 
     function nowStr(){ return new Date().toLocaleString('ru'); }
     function loadOrders(){
@@ -3363,8 +3313,18 @@ updateCartUI();
       }
       return '<div class="prod-row" style="flex-direction:column;align-items:stretch;' + (isReturn ? 'background:#fff5f8;border:1.5px solid #f8bbd0;border-radius:12px;padding:12px;margin-bottom:10px;' : '') + '">' +
         '<div class="prod-info" style="width:100%;">' +
-          '<div class="t">Заказ #' + (o.id ? String(o.id).slice(-6) : (realIndex+1)) + ' · ' + (o.user || 'гость') + '</div>' +
+          '<div class="t" style="display:flex;align-items:center;justify-content:space-between;gap:8px;"><span>Заказ #' + (o.id ? String(o.id).slice(-6) : (realIndex+1)) + ' · ' + (o.user || 'гость') + '</span><button type="button" class="admin-btn secondary small cc-order-toggle" aria-expanded="false" style="flex:none;">Открыть ▾</button></div>' +
+          '<div class="cc-order-details" data-order-details="' + realIndex + '" style="display:none;margin-top:10px;">' +
           '<div class="m" style="font-weight:600;color:#333;">👤 ' + (o.buyerName || '—') + ' · 📞 ' + (o.buyerPhone || '—') + '</div>' +
+          (function(){
+            var __mappedCode = window.__ccUserCodeMap && ((o.__ccUserId && window.__ccUserCodeMap.byId[String(o.__ccUserId)]) || window.__ccUserCodeMap.byLogin[String(o.user || '').trim().toLowerCase()]);
+            var __code = String(__mappedCode || o.uniqueCode || '') || '—';
+            var __uid = String(o.__ccUserId || (window.__ccUserCodeMap && window.__ccUserCodeMap.idByLogin[String(o.user || '').trim().toLowerCase()]) || '');
+            var __esc = function(s){ return String(s).replace(/'/g, "\\'"); };
+            return '<div class="m" style="font-weight:700;color:#7b1fa2;background:#f6ecfd;border:1.5px solid #e3c8f5;border-radius:10px;padding:7px 9px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">🔢 Уникальный код: <b style="font-size:15px;">' + __code + '</b>' +
+              (__uid ? '<button type="button" class="admin-btn secondary small" style="margin-left:auto;padding:4px 10px;font-size:11px;" onclick="window.adminChangeUserCode(\'' + __esc(o.user || '') + '\',\'' + __esc(__uid) + '\')">Изменить код</button>' : '') +
+            '</div>';
+          })() +
           '<div class="p">' + (o.totalText || (o.total + ' с')) + '</div>' +
           '<div class="m">' + (o.method || '') + '</div>' +
           (o.paidWith === 'bonus'
@@ -3412,8 +3372,21 @@ updateCartUI();
             '<button type="button" class="admin-btn danger small btn-ord-cancel" data-oi="'+realIndex+'" style="flex:1;min-width:100px;">✕ Отменить</button>' +
             '<button type="button" class="admin-btn danger small btn-ord-delete" data-oi="'+realIndex+'" style="flex:1;min-width:100px;">🗑 Удалить</button>' +
           '</div>' +
+          '</div>' +
         '</div></div>';
     }).join('');
+
+    // Сворачивание/раскрытие подробностей каждого заказа.
+    el.querySelectorAll('.cc-order-toggle').forEach(function(btn){
+      btn.onclick = function(){
+        var details = btn.closest('.prod-row').querySelector('.cc-order-details');
+        if (!details) return;
+        var opening = details.style.display === 'none';
+        details.style.display = opening ? 'block' : 'none';
+        btn.textContent = opening ? 'Закрыть ▴' : 'Открыть ▾';
+        btn.setAttribute('aria-expanded', opening ? 'true' : 'false');
+      };
+    });
 
     // Bind buttons by class (more reliable)
     el.querySelectorAll('.btn-save-times').forEach(function(btn){
@@ -4643,6 +4616,8 @@ updateCartUI();
         if (svg) svg.style.display = '';
       }
     });
+    var __profCodeEl = document.getElementById('profUniqueCode');
+    if (__profCodeEl) __profCodeEl.textContent = p.uniqueCode || '—';
   }
   function openUserProfile(){
     if (!requireLogin()) return;
@@ -4672,6 +4647,13 @@ updateCartUI();
       }
     }
     window.__profPhoto = p.photo || '';
+    try {
+      var __codeEl = document.getElementById('profUniqueCode');
+      if (__codeEl) __codeEl.textContent = p.uniqueCode || '—';
+      if (!p.uniqueCode && window.ccSupabase && window.__ccAuthUserId && !window.__ccIsSupabaseAdmin && typeof window.__ccEnsureUniqueCode === 'function') {
+        window.__ccEnsureUniqueCode(p, window.__ccAuthUserId);
+      }
+    } catch(e){}
     if (typeof window.__ccUpdateBonusUI === 'function') window.__ccUpdateBonusUI();
     showScreen('scr-user-profile');
     document.querySelectorAll('.tab').forEach(function(t){ t.classList.remove('active'); });
@@ -4762,7 +4744,8 @@ updateCartUI();
           }
           var savedLogin = loginChanged ? newLogin : oldLogin;
           var __keptBonus = (typeof window.__ccGetBonus === 'function') ? window.__ccGetBonus() : ((window.__ccUserProfile && window.__ccUserProfile.bonusBonus) || 0);
-          var profile = {name:name, phone:phone, photo:photo, __login:savedLogin, bonusBonus:__keptBonus};
+          var __keptCode = (typeof loadUserProfile === 'function') ? String(loadUserProfile().uniqueCode || '') : '';
+          var profile = {name:name, phone:phone, photo:photo, __login:savedLogin, bonusBonus:__keptBonus, uniqueCode:__keptCode};
           var profileSave = await window.ccSupabase.from('cc_profiles').upsert({id:window.__ccAuthUserId, data:profile}, {onConflict:'id'});
           if (profileSave.error) throw profileSave.error;
           window.__ccUserProfile = profile;
@@ -5186,6 +5169,7 @@ updateCartUI();
         bonusPendingApproval: (payChannel !== 'bonus' && total >= 20) ? true : false,
         bonusCredited: false,
         deliveryMethod: (window.__deliveryMethod === 'auto') ? 'Авто' : 'Авиа',
+        uniqueCode: (typeof loadUserProfile === 'function' ? String(loadUserProfile().uniqueCode || '') : ''),
         user: user,
         status: 'Ожидает отправки',
         address: (typeof window.__orderAddressText === 'string') ? window.__orderAddressText : '',
@@ -5727,9 +5711,16 @@ updateCartUI();
       catalogSyncBusy = true;
       try {
         var cloud = await loadCloudProducts();
-        // Защита витрины: пустой/неполный ответ Supabase не должен стирать товары.
+        // Firestore является единственным источником каталога. Пустой ответ означает пустую витрину.
         if (!cloud.length) {
-          console.warn('[Com Cargo] Пустой каталог из Supabase — сохраняем текущие товары.');
+          lastCatalogJson = '[]';
+          if (PRODUCTS.length) {
+            PRODUCTS.splice(0, PRODUCTS.length);
+            try { localStorage.setItem('cc_products', '[]'); } catch(e) {}
+            if (typeof renderCategories === 'function') renderCategories();
+            if (typeof renderGrid === 'function') renderGrid();
+            if (typeof renderAdminProducts === 'function') renderAdminProducts();
+          }
           return;
         }
         var signature = JSON.stringify(cloud);
@@ -5765,7 +5756,7 @@ updateCartUI();
       }
     }
     // Локальный список используется только как быстрый предварительный показ.
-    // Сразу после старта обязательно сверяем его с единственным источником — Supabase.
+    // Сразу после старта обязательно сверяем его с единственным источником — Firestore.
     try { lastCatalogJson = JSON.stringify(PRODUCTS); } catch(e){}
     window.ccRefreshSharedCatalog = function(force){
       if(force) window.__ccForceCatalogRefresh = true;
@@ -5811,7 +5802,6 @@ updateCartUI();
     window.addEventListener('focus', function(){ refreshSharedCatalog(); refreshSharedSettings(); });
     try {
       window.ccSupabase.channel('cc-store-live')
-        .on('postgres_changes', {event: '*', schema: 'public', table: 'cc_product_items'}, refreshSharedCatalog)
         .on('postgres_changes', {event: '*', schema: 'public', table: 'cc_settings'}, refreshSharedSettings)
         .subscribe(function(status){
           if (status === 'SUBSCRIBED') {
@@ -6490,5 +6480,177 @@ updateCartUI();
   })
 -->
 
+
+<script>
+/*
+SUPABASE EDGE FUNCTION: cc-admin-change-user-code
+Актуальный исходный код находится в отдельном файле index.ts.
+Секреты SUPABASE_URL и SUPABASE_SERVICE_ROLE_KEY задаются в настройках Edge Function;
+service_role никогда не вставлять в HTML.
+*/
+
+/* ===== Уникальный код покупателя (5–6 цифр) + автоудаление доставленных заказов через 1 час ===== */
+(function(){
+  function parseCcDateLocal(s){
+    if (!s) return 0;
+    var m = String(s).match(/(\d{1,2})\.(\d{1,2})\.(\d{4}),?\s*(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+    if (!m) return 0;
+    return new Date(+m[3], +m[2]-1, +m[1], +m[4], +m[5], +(m[6]||0)).getTime();
+  }
+
+  /* --- генерация уникального кода (проверка на уникальность в базе) --- */
+  window.__ccGenerateCode = async function(){
+    for (var t = 0; t < 12; t++) {
+      var len = Math.random() < 0.5 ? 5 : 6;
+      var min = len === 5 ? 10000 : 100000;
+      var max = len === 5 ? 99999 : 999999;
+      var code = String(Math.floor(min + Math.random() * (max - min + 1)));
+      try {
+        if (!window.ccSupabase) return code;
+        var res = await window.ccSupabase.from('cc_profiles').select('id').eq('data->>uniqueCode', code).limit(1);
+        if (res.error) throw res.error;
+        if (!res.data || !res.data.length) return code;
+      } catch(e) { return code; }
+    }
+    return String(Math.floor(100000 + Math.random() * 900000));
+  };
+
+  /* --- гарантия наличия кода у покупателя: создаёт при первом входе --- */
+  window.__ccEnsureUniqueCode = async function(profile, authId){
+    try {
+      if (!window.ccSupabase || !authId) return null;
+      var prof = profile || {};
+      if (prof.uniqueCode && /^\d{5,6}$/.test(String(prof.uniqueCode))) return String(prof.uniqueCode);
+      var code = await window.__ccGenerateCode();
+      var data = Object.assign({}, prof, { uniqueCode: code });
+      var save = await window.ccSupabase.from('cc_profiles').upsert({ id: authId, data: data }, { onConflict: 'id' });
+      if (save.error) throw save.error;
+      window.__ccUserProfile = data;
+      var login = '';
+      try { login = (localStorage.getItem('cc_user') || '').trim().toLowerCase(); } catch(e){}
+      try { if (login) localStorage.setItem('cc_user_profile_' + login, JSON.stringify(data)); } catch(e){}
+      var el = document.getElementById('profUniqueCode');
+      if (el) el.textContent = code;
+      return code;
+    } catch(e) {
+      console.warn('[Com Cargo] Не удалось создать уникальный код:', e.message || e);
+      return null;
+    }
+  };
+
+  /* --- карта кодов для администратора (логин/user_id -> код) --- */
+  var lastMapFetch = 0;
+  window.__ccUserCodeMap = { byLogin: {}, byId: {}, idByLogin: {}, dataById: {} };
+  window.__ccRefreshCodeMap = async function(force){
+    try {
+      if (!force && Date.now() - lastMapFetch < 10000) return;
+      if (!window.ccSupabase || !window.__ccIsSupabaseAdmin) return;
+      var res = await window.ccSupabase.from('cc_profiles').select('id,data');
+      if (res.error) return;
+      lastMapFetch = Date.now();
+      var map = { byLogin: {}, byId: {}, idByLogin: {}, dataById: {} };
+      (res.data || []).forEach(function(row){
+        var d = row.data || {};
+        var login = String(d.__login || '').trim().toLowerCase();
+        var code = String(d.uniqueCode || '');
+        if (code) { map.byId[String(row.id)] = code; if (login) map.byLogin[login] = code; }
+        if (login) map.idByLogin[login] = String(row.id);
+        map.dataById[String(row.id)] = d;
+      });
+      window.__ccUserCodeMap = map;
+      window.__ccCodeMapLoaded = true;
+    } catch(e) { console.warn('[Com Cargo] Карта кодов:', e.message || e); }
+  };
+
+  /* --- администратор меняет уникальный код покупателя --- */
+  window.adminChangeUserCode = async function(login, userId){
+    try {
+      login = String(login || '').trim().toLowerCase();
+      userId = String(userId || '');
+      if (!userId) { alert('Не удалось определить аккаунт покупателя (нет user_id в заказе).'); return; }
+      var cur = (window.__ccUserCodeMap.byId[userId]) || (login && window.__ccUserCodeMap.byLogin[login]) || '';
+      var v = prompt('Новый уникальный код для «' + (login || userId) + '»\n(5 или 6 цифр, только цифры):', cur);
+      if (v === null) return;
+      v = String(v).trim();
+      if (!/^\d{5,6}$/.test(v)) { alert('Код должен состоять из 5 или 6 цифр.'); return; }
+      for (var k in window.__ccUserCodeMap.byId) {
+        if (String(window.__ccUserCodeMap.byId[k]) === v && String(k) !== userId) {
+          alert('Такой код уже есть у другого покупателя. Придумайте другой.'); return;
+        }
+      }
+      if (!window.ccSupabase || !window.__ccIsSupabaseAdmin) throw new Error('Нет подтверждённой сессии администратора.');
+      // Изменение выполняется серверной Edge Function с service role,
+      // потому что RLS запрещает обычному клиенту upsert в cc_profiles.
+      var save = await window.ccSupabase.functions.invoke('cc-admin-change-user-code', {
+        body: { userId: userId, login: login, uniqueCode: v }
+      });
+      if (save.error) throw save.error;
+      if (!save.data || save.data.ok !== true) throw new Error((save.data && save.data.error) || 'Сервер не подтвердил сохранение кода.');
+      await window.__ccRefreshCodeMap(true);
+      // Обновляем код и в уже созданных заказах в локальном кэше,
+      // чтобы старое значение заказа не перекрывало новый код профиля.
+      var __ordersForCode = Array.isArray(window.__ccOrders) ? window.__ccOrders : [];
+      __ordersForCode.forEach(function(order){
+        if (!order) return;
+        var sameId = String(order.__ccUserId || '') === userId;
+        var sameLogin = String(order.user || '').trim().toLowerCase() === login;
+        if (sameId || sameLogin) order.uniqueCode = v;
+      });
+      try { localStorage.setItem('cc_orders', JSON.stringify(__ordersForCode)); } catch(e){}
+      window.__ccAdminOrdersSig = 'code-changed-' + Date.now();
+      if (typeof renderAdminOrders === 'function') renderAdminOrders();
+      try { if (typeof toast === 'function') toast('Уникальный код обновлён: ' + v); } catch(e){}
+    } catch(e) {
+      alert('Не удалось изменить код: ' + (e.message || e));
+    }
+  };
+
+  /* --- автоудаление доставленных заказов через 1 час (серверное удаление через Edge Function) --- */
+  window.__ccPurgeBusy = false;
+  window.__ccPurgeDelivered = async function(){
+    if (!window.ccSupabase || !window.__ccIsSupabaseAdmin || window.__ccPurgeBusy) return;
+    window.__ccPurgeBusy = true;
+    try {
+      var result = await window.ccSupabase.functions.invoke('cc-admin-change-user-code', {
+        body: { action: 'purge-delivered' }
+      });
+      if (result.error) throw result.error;
+      var data = result.data || {};
+      if (data.ok !== true) throw new Error(data.error || 'Сервер не подтвердил очистку заказов.');
+      var removed = Array.isArray(data.deleted) ? data.deleted : [];
+      if (!removed.length) return;
+      var removedIds = {};
+      var removedKeys = {};
+      removed.forEach(function(row){
+        if (row && row.id != null) removedIds[String(row.id)] = true;
+        if (row && row.record_key) removedKeys[String(row.record_key)] = true;
+      });
+      window.__ccOrders = (window.__ccOrders || []).filter(function(o){
+        if (!o) return false;
+        if (o.__ccDbId != null && removedIds[String(o.__ccDbId)]) return false;
+        if (o.__ccRecordKey && removedKeys[String(o.__ccRecordKey)]) return false;
+        return true;
+      });
+      try { localStorage.setItem('cc_orders', JSON.stringify(window.__ccOrders)); } catch(e){}
+      window.__ccAdminOrdersSig = 'purged-' + Date.now();
+      if (typeof renderAdminOrders === 'function') renderAdminOrders();
+      if (typeof toast === 'function') toast('Доставленные заказы старше 1 часа удалены');
+    } catch(err) {
+      console.warn('[Com Cargo] Серверная очистка доставленных заказов:', err && err.message ? err.message : err);
+    } finally {
+      window.__ccPurgeBusy = false;
+    }
+  };
+
+  /* периодическая очистка и обновление кодов, пока открыта админ-панель */
+  setInterval(function(){
+    var aw = document.getElementById('adminWrap');
+    if (aw && aw.classList.contains('show') && window.__ccIsSupabaseAdmin) {
+      window.__ccPurgeDelivered();
+      window.__ccRefreshCodeMap();
+    }
+  }, 30000);
+})();
+</script>
 </body>
 </html>
