@@ -1219,99 +1219,18 @@ try {
   console.error('[Com Cargo] Firebase initialization failed:', firebaseInitError);
 }
 </script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 <script>
-/* Com Cargo: Firebase Authentication + Firestore adapter. */
-(function(){
-  if (!window.ccFirebaseReady || !window.ccFirebaseAuth || !window.ccFirestore) return;
-  var auth = window.ccFirebaseAuth;
-  var db = window.ccFirestore;
-  var USERS_DOMAIN = 'users.comcargo.com';
-  function err(e){ return {message:(e && e.message) ? e.message : String(e), code:e && e.code}; }
-  function userShape(u){ return u ? {id:u.uid, uid:u.uid, email:u.email, user_metadata:u.displayName ? {full_name:u.displayName} : {}, app_metadata:{provider:'firebase'}} : null; }
-  async function sessionShape(){ var u=auth.currentUser; if(!u) return null; var token=await u.getIdToken(); return {access_token:token, token_type:'bearer', user:userShape(u)}; }
-  var firebaseAuthFacade={
-    signUp: async function(p){ try { var c=await auth.createUserWithEmailAndPassword(p.email,p.password); if(p.options&&p.options.data&&p.options.data.full_name) await c.user.updateProfile({displayName:p.options.data.full_name}); return {data:{user:userShape(c.user),session:await sessionShape()},error:null}; } catch(e){return {data:{user:null,session:null},error:err(e)};} },
-    signInWithPassword: async function(p){ try { var c=await auth.signInWithEmailAndPassword(p.email,p.password); return {data:{user:userShape(c.user),session:await sessionShape()},error:null}; } catch(e){return {data:{user:null,session:null},error:err(e)};} },
-    signOut: async function(){ try { await auth.signOut(); return {error:null}; } catch(e){return {error:err(e)};} },
-    getSession: async function(){ try{return {data:{session:await sessionShape()},error:null};}catch(e){return {data:{session:null},error:err(e)};} },
-    getUser: async function(){ try{return {data:{user:userShape(auth.currentUser)},error:null};}catch(e){return {data:{user:null},error:err(e)};} },
-    updateUser: async function(p){ try { if(!auth.currentUser) throw new Error('Нет активного входа Firebase'); if(p.password) await auth.currentUser.updatePassword(p.password); if(p.email) await auth.currentUser.updateEmail(p.email); return {data:{user:userShape(auth.currentUser)},error:null}; }catch(e){return {data:{user:null},error:err(e)};} }
-  };
-  function fieldValue(row,key){ if(key==='data->>uniqueCode') return row.data && row.data.uniqueCode; if(key.indexOf('data->>')===0) return row.data && row.data[key.slice(7)]; return row[key]; }
-  function Query(table){ this.table=table; this.op='select'; this.payload=null; this.filters=[]; this.sort=null; this.max=null; this.returning=false; this.singleMode=''; }
-  Query.prototype.select=function(){this.returning=true;return this;};
-  Query.prototype.eq=function(k,v){this.filters.push([k,v]);return this;};
-  Query.prototype.order=function(k,o){this.sort=[k,!!(o&&o.ascending)];return this;};
-  Query.prototype.limit=function(n){this.max=n;return this;};
-  Query.prototype.maybeSingle=function(){this.singleMode='maybe';return this.run();};
-  Query.prototype.single=function(){this.singleMode='single';return this.run();};
-  Query.prototype.upsert=function(p){this.op='upsert';this.payload=p;return this;};
-  Query.prototype.insert=function(p){this.op='insert';this.payload=p;return this;};
-  Query.prototype.update=function(p){this.op='update';this.payload=p;return this;};
-  Query.prototype.delete=function(){this.op='delete';return this;};
-  Query.prototype.then=function(resolve,reject){return this.run().then(resolve,reject);};
-  Query.prototype.run=async function(){
-    try{
-      var col=db.collection(this.table), rows=[], now=new Date().toISOString(), payload=this.payload;
-      if(this.op==='insert'||this.op==='upsert'){
-        var list=Array.isArray(payload)?payload:[payload], made=[];
-        for(var i=0;i<list.length;i++){
-          var item=Object.assign({},list[i]||{});
-          // Для insert используем новый ID и НЕ читаем документ заранее:
-          // правила Firestore могут запрещать покупателю чтение ещё не созданного заказа.
-          // Проверка ref.get() до записи вызывала Missing or insufficient permissions.
-          var id=String(this.op==='insert' ? col.doc().id : (item.id || (this.table==='cc_orders' ? item.record_key : '') || col.doc().id));
-          var ref=col.doc(id);
-          item.id=id; if(!item.created_at)item.created_at=now; item.updated_at=now;
-          await ref.set(item,{merge:this.op==='upsert'}); made.push(item);
-        }
-        rows=made;
-      } else {
-        var idFilter=this.filters.find(function(f){return f[0]==='id';});
-        var snapAll;
-        if(idFilter){
-          var one=await col.doc(String(idFilter[1])).get();
-          snapAll={forEach:function(fn){if(one.exists)fn(one);}};
-        } else {
-          var query=col;
-          this.filters.forEach(function(f){
-            var field=f[0];
-            if(field==='data->>uniqueCode') field='data.uniqueCode';
-            else if(field.indexOf('data->>')===0) field='data.'+field.slice(7);
-            query=query.where(field,'==',f[1]);
-          });
-          if(this.sort) query=query.orderBy(this.sort[0],this.sort[1]?'asc':'desc');
-          if(this.max!=null) query=query.limit(this.max);
-          snapAll=await query.get();
-        }
-        snapAll.forEach(function(d){var x=d.data(); if(!x.id)x.id=d.id; rows.push(x);});
-        rows=rows.filter(function(row){return this.filters.every(function(f){return String(fieldValue(row,f[0]))===String(f[1]);});},this);
-        if(this.op==='update'){
-          for(var j=0;j<rows.length;j++){var old=rows[j], patch=Object.assign({},payload||{},{updated_at:now}); await col.doc(String(old.id)).set(patch,{merge:true}); Object.assign(old,patch);}
-        } else if(this.op==='delete'){
-          for(var k=0;k<rows.length;k++) await col.doc(String(rows[k].id)).delete();
-        }
-      }
-      if(this.sort){var sk=this.sort[0],asc=this.sort[1]; rows.sort(function(a,b){var av=fieldValue(a,sk),bv=fieldValue(b,sk);return (av>bv?1:av<bv?-1:0)*(asc?1:-1);});}
-      if(this.max!=null) rows=rows.slice(0,this.max);
-      var data=rows;
-      if(this.singleMode){ if(rows.length>1&&this.singleMode==='single') throw new Error('Ожидалась одна запись, найдено несколько'); data=rows[0]||null; if(!data&&this.singleMode==='single') throw new Error('Запись не найдена'); }
-      return {data:data,error:null,count:rows.length};
-    }catch(e){return {data:null,error:err(e),count:null};}
-  };
-  var bridge={
-    auth:firebaseAuthFacade,
-    from:function(table){ return new Query(table); },
-    functions: { invoke: async function(){ return {data:null,error:{message:'Эта серверная функция ещё не перенесена в Firebase.'}}; } },
-    channel: function(){ return {on:function(){return this;}, subscribe:function(){return this;}}; },
-    removeChannel: async function(){ return {data:null,error:null}; }
-  };
-  window.ccFirebaseBackend=bridge;
-  window.__ccDataBackend='firebase';
-  window.__ccFirebaseUserCollections=['cc_profiles','cc_orders','cc_settings','cc_messages'];
-  window.__ccFirebaseBonusBackendReady=false; // бонусные транзакции нужно вынести в защищённую Cloud Function до включения правил.
-  console.info('[Com Cargo] Firebase Auth + Firestore adapter enabled.');
-})();
+// Подключение к текущему проекту Supabase Com-Cargo. Используется publishable key.
+window.CC_SUPABASE_URL = 'https://wcgrhpqyauflgjyhqikn.supabase.co';
+window.CC_SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_P4wAfy81Sg4ppko4BMbvKQ_31ZO7yx7';
+window.ccSupabase = (window.supabase && window.supabase.createClient &&
+                     window.CC_SUPABASE_URL && window.CC_SUPABASE_PUBLISHABLE_KEY)
+  ? window.supabase.createClient(
+      window.CC_SUPABASE_URL,
+      window.CC_SUPABASE_PUBLISHABLE_KEY
+    )
+  : null;
 </script>
 <script>
 const SOM = 1; // цены сразу в сомони (с)
@@ -2013,14 +1932,14 @@ updateCartUI();
   }
   async function saveSettings(s){
     var next = Object.assign({}, DEFAULT_SETTINGS, s || {});
-    if (!window.ccFirebaseBackend || !window.__ccIsFirebaseAdmin) {
-      throw new Error('Нет подтверждённой авторизации администратора в Firebase. Войдите в админ-панель заново.');
+    if (!window.ccSupabase || !window.__ccIsSupabaseAdmin) {
+      throw new Error('Нет подтверждённой авторизации администратора в Supabase. Войдите в админ-панель заново.');
     }
     // Read latest shared settings first, then merge only the fields being edited.
-    var current = await window.ccFirebaseBackend.from('cc_settings').select('data').eq('id', 1).maybeSingle();
+    var current = await window.ccSupabase.from('cc_settings').select('data').eq('id', 1).maybeSingle();
     if (current.error) throw current.error;
     var shared = Object.assign({}, (current.data && current.data.data) || {}, next);
-    var saved = await window.ccFirebaseBackend.from('cc_settings').upsert({id: 1, data: shared, updated_at: new Date().toISOString()});
+    var saved = await window.ccSupabase.from('cc_settings').upsert({id: 1, data: shared, updated_at: new Date().toISOString()});
     if (saved.error) throw saved.error;
     window.__ccSettings = Object.assign({}, shared);
     try { localStorage.setItem('cc_settings', JSON.stringify(shared)); } catch(e){}
@@ -2063,15 +1982,15 @@ updateCartUI();
     try { localStorage.setItem('cc_addresses', JSON.stringify(arr)); } catch(e){}
     try { localStorage.setItem('cc_address', JSON.stringify(arr[0] || {})); } catch(e){}
     // Сначала подтверждаем запись в общей базе; только после этого показываем успех.
-    if (!window.ccFirebaseBackend || !window.__ccIsFirebaseAdmin) {
-      throw new Error('Нет подтверждённой авторизации администратора в Firebase. Войдите в админ-панель заново.');
+    if (!window.ccSupabase || !window.__ccIsSupabaseAdmin) {
+      throw new Error('Нет подтверждённой авторизации администратора в Supabase. Войдите в админ-панель заново.');
     }
     try {
-      var current = await window.ccFirebaseBackend.from('cc_settings').select('data').eq('id', 1).maybeSingle();
+      var current = await window.ccSupabase.from('cc_settings').select('data').eq('id', 1).maybeSingle();
       if (current.error) throw current.error;
       var shared = Object.assign({}, (current.data && current.data.data) || window.__ccSettings || {});
       shared.addresses = arr.slice();
-      var saved = await window.ccFirebaseBackend.from('cc_settings').upsert({
+      var saved = await window.ccSupabase.from('cc_settings').upsert({
         id: 1, data: shared, updated_at: new Date().toISOString()
       });
       if (saved.error) throw saved.error;
@@ -2104,10 +2023,10 @@ updateCartUI();
     } catch(e) {}
     return null;
   }
-  // Разрешённые аккаунты администраторов Com Cargo (Firebase UID).
+  // Разрешённые аккаунты администраторов Com Cargo (Supabase Auth UID).
   function isComCargoAdminId(id){
-    return id === 'ehDydy1fDcXpfmmSS7bleF3IUUH2' ||
-           id === 'QQ1bHWxUBxVmDA71VCGb7UyH5Q13';
+    return id === 'f65d0f56-5fc8-4ca6-8400-6bd1afeb8cc6' ||
+           id === 'cc9a7599-d908-45ec-87bd-20a038767c3c';
   }
   async function requireFirebaseAdminSession(){
     if (!window.ccFirebaseReady || !window.ccFirebaseAuth || !window.ccFirestore) {
@@ -2125,10 +2044,23 @@ updateCartUI();
   }
 
   async function requireCcAdminSession(){
-    var user = await requireFirebaseAdminSession();
-    window.__ccIsFirebaseAdmin = true;
-    window.__ccAuthUserId = user.uid;
-    return {data:{session:{user:{id:user.uid}}},error:null};
+    if (!window.ccSupabase) throw new Error('Нет соединения с Supabase. Проверьте интернет.');
+    var db = window.ccSupabase;
+    var sessionResult = await db.auth.getSession();
+    if (sessionResult.error) throw sessionResult.error;
+    var session = sessionResult.data && sessionResult.data.session;
+    if (!session || !session.user || !isComCargoAdminId(session.user.id)) {
+      var refresh = await db.auth.refreshSession();
+      if (refresh.error) throw refresh.error;
+      session = refresh.data && refresh.data.session;
+    }
+    if (!session || !session.user || !isComCargoAdminId(session.user.id)) {
+      window.__ccIsSupabaseAdmin = false;
+      throw new Error('Сессия администратора не подтверждена. Войдите в аккаунт администратора снова.');
+    }
+    window.__ccIsSupabaseAdmin = true;
+    window.__ccAuthUserId = session.user.id;
+    return session;
   }
 
   async function loadCloudProducts(){
@@ -2191,8 +2123,8 @@ updateCartUI();
     return { secure_url: result.secure_url, public_id: result.public_id };
   }
 
-  // Удаляем фото через защищённую Firebase Cloud Function, затем документ Firestore.
-  // Секрет Cloudinary хранится только на сервере — в HTML его нет.
+  // Удаляем фото через защищённый Vercel API, затем документ Firestore.
+  // Секрет Cloudinary хранится только в Environment Variables Vercel — в HTML его нет.
   async function ccDeleteProductAndImages(productId){
     var adminUser = await requireFirebaseAdminSession();
     var pid = Number(productId);
@@ -2254,7 +2186,7 @@ updateCartUI();
     var imagesDeleted = 0;
     if (publicIds.length) {
       var token = await adminUser.getIdToken(true);
-      var endpoint = 'https://us-central1-com-cargo-91fa2.cloudfunctions.net/ccDeleteCloudinaryImages';
+      var endpoint = '/api/cloudinary-delete';
       var response;
       try {
         response = await fetch(endpoint, {
@@ -2266,12 +2198,12 @@ updateCartUI();
           body: JSON.stringify({ public_ids: publicIds })
         });
       } catch(networkError) {
-        throw new Error('Не удалось связаться с Firebase Function для удаления фотографий: ' +
+        throw new Error('Не удалось связаться с Vercel API для удаления фотографий: ' +
           (networkError && networkError.message ? networkError.message : networkError));
       }
       var result;
       try { result = await response.json(); }
-      catch(parseError) { throw new Error('Firebase Function вернула некорректный ответ при удалении фотографий.'); }
+      catch(parseError) { throw new Error('Vercel API вернул некорректный ответ при удалении фотографий.'); }
       if (!response.ok || !result || result.deleted !== true) {
         throw new Error((result && result.error) || ('Не удалось удалить фотографии Cloudinary (HTTP ' + response.status + ').'));
       }
@@ -2369,11 +2301,11 @@ updateCartUI();
   }
 
   async function migrateAllProductImagesToStorage(){
-    alert('Перенос из старой таблицы Firebase отключён. Каталог Com-Cargo теперь работает через Firebase Firestore.');
+    alert('Перенос из старой таблицы Supabase отключён. Каталог Com-Cargo теперь работает через Firebase Firestore.');
   }
 
   // Быстрый запуск витрины: сохраняем локальный каталог и показываем его сразу.
-  // Firestore обновляет список в фоне; кэш не удаляем при первом запуске версии.
+  // Supabase затем обновляет список в фоне; кэш не удаляем при первом запуске версии.
   try {
     if (!localStorage.getItem('cc_catalog_v2')) {
       localStorage.setItem('cc_catalog_v2', '1');
@@ -2614,7 +2546,7 @@ updateCartUI();
       return;
     }
     // Администраторы входят через Firebase Authentication. Для прежних
-    // административных операций с заказами/настройками дополнительно пробуем Firebase Auth.
+    // административных операций с заказами/настройками дополнительно пробуем Supabase Auth.
     if (user === 'admin') {
       if (!window.ccFirebaseReady || !window.ccFirebaseAuth) {
         if (err) { err.textContent = 'Firebase не подключён. Проверьте интернет и обновите страницу.'; err.classList.add('show'); }
@@ -2644,10 +2576,17 @@ updateCartUI();
         window.__ccFirebaseAdminUid = firebaseUser.uid;
         window.__ccLimitedAdmin = (adminAuthEmail === 'admin@comcargo.shop');
 
-        // Администратор работает с заказами и профилями через Firebase UID.
-        // Firestore Rules дополнительно проверяют custom claims admin/role.
-        window.__ccIsFirebaseAdmin = true;
-        window.__ccAuthUserId = firebaseUser.uid;
+        // Сохраняем совместимость с существующими разделами Supabase.
+        // Если пароль/аккаунт совпадает в Supabase, заказы и настройки продолжат работать.
+        window.__ccIsSupabaseAdmin = false;
+        window.__ccAuthUserId = null;
+        try {
+          var legacyAuth = await window.ccSupabase.auth.signInWithPassword({ email: adminAuthEmail, password: pass });
+          if (!legacyAuth.error && legacyAuth.data && legacyAuth.data.user && isComCargoAdminId(legacyAuth.data.user.id)) {
+            window.__ccIsSupabaseAdmin = true;
+            window.__ccAuthUserId = legacyAuth.data.user.id;
+          }
+        } catch(legacyError) { console.warn('[Com Cargo] Supabase admin session not available:', legacyError.message || legacyError); }
 
         try {
           localStorage.setItem('cc_user', 'admin');
@@ -2665,9 +2604,9 @@ updateCartUI();
         if (err) err.classList.remove('show');
         showAdmin();
 
-        if (window.__ccIsFirebaseAdmin && !window.__ccLimitedAdmin) {
+        if (window.__ccIsSupabaseAdmin && !window.__ccLimitedAdmin) {
           try {
-            var remoteOrders = await window.ccFirebaseBackend.from('cc_orders').select('id, record_key, data, created_at, user_id').order('created_at', {ascending: false});
+            var remoteOrders = await window.ccSupabase.from('cc_orders').select('id, record_key, data, created_at, user_id').order('created_at', {ascending: false});
             if (remoteOrders.error) throw remoteOrders.error;
             var cloudList = (remoteOrders.data || []).map(function(row){
               var item = row && row.data && typeof row.data === 'object' ? row.data : null;
@@ -2689,11 +2628,11 @@ updateCartUI();
             console.warn('[Com Cargo] Не удалось загрузить облачные заказы:', orderLoadError.message || orderLoadError);
           }
         } else if (!window.__ccLimitedAdmin && typeof say === 'function') {
-          say('Вход в товары выполнен через Firebase. Заказы и профили загружаются из Firebase Firestore.');
+          say('Вход в товары выполнен через Firebase. Для управления заказами и настройками требуется также действующая сессия Supabase администратора.');
         }
       } catch (authError) {
         window.__ccIsFirebaseAdmin = false;
-        window.__ccIsFirebaseAdmin = false;
+        window.__ccIsSupabaseAdmin = false;
         window.__ccLimitedAdmin = false;
         try { localStorage.setItem('cc_limited_admin_mode','0'); } catch(e){}
         if (err) {
@@ -2703,21 +2642,21 @@ updateCartUI();
       }
       return;
     }
-    // Покупатели входят через Firebase Authentication. Логин преобразуется во внутренний email.
-    if (!window.ccFirebaseBackend) {
-      if (err) { err.textContent = 'Нет подключения к Firebase. Проверьте интернет.'; err.classList.add('show'); }
+    // Покупатели входят через Supabase Auth. Логин преобразуется во внутренний email.
+    if (!window.ccSupabase) {
+      if (err) { err.textContent = 'Нет подключения к Supabase. Проверьте интернет.'; err.classList.add('show'); }
       return;
     }
     if (err) { err.textContent = 'Выполняется вход…'; err.classList.add('show'); }
     try {
-      var customerAuth = await window.ccFirebaseBackend.auth.signInWithPassword({
+      var customerAuth = await window.ccSupabase.auth.signInWithPassword({
         email: user + '@users.comcargo.com', password: pass
       });
       if (customerAuth.error) throw customerAuth.error;
       var authUser = customerAuth.data && customerAuth.data.user;
       if (!authUser) throw new Error('Не удалось получить аккаунт покупателя.');
       window.__ccAuthUserId = authUser.id;
-      window.__ccIsFirebaseAdmin = false;
+      window.__ccIsSupabaseAdmin = false;
       window.__ccCustomerOrderSyncReady = false;
       try { localStorage.setItem('cc_user', user); localStorage.setItem('cc_role', 'user'); } catch(e){}
       try { if (typeof cart !== 'undefined') cart = []; if (typeof updateCartUI === 'function') updateCartUI(); } catch(e){}
@@ -2728,7 +2667,7 @@ updateCartUI();
       // Профиль и история заказов загружаются отдельно и не блокируют вход.
       (async function(){
         try {
-          var profResult = await window.ccFirebaseBackend.from('cc_profiles').select('data').eq('id', authUser.id).maybeSingle();
+          var profResult = await window.ccSupabase.from('cc_profiles').select('data').eq('id', authUser.id).maybeSingle();
           if (profResult.error) throw profResult.error;
           var prof = profResult.data && profResult.data.data ? profResult.data.data : {};
           prof.__login = user;
@@ -2740,7 +2679,7 @@ updateCartUI();
           console.warn('[Com Cargo] Не удалось загрузить профиль:', profileError.message || profileError);
         }
         try {
-          var orderResult = await window.ccFirebaseBackend.from('cc_orders').select('id,record_key,data,created_at,user_id').eq('user_id', authUser.id).order('created_at', {ascending:false});
+          var orderResult = await window.ccSupabase.from('cc_orders').select('id,record_key,data,created_at,user_id').eq('user_id', authUser.id).order('created_at', {ascending:false});
           if (orderResult.error) throw orderResult.error;
           var cloudOrders = (orderResult.data || []).map(function(row){
             var item = row && row.data && typeof row.data === 'object' ? row.data : null;
@@ -2776,7 +2715,7 @@ updateCartUI();
     var pass2 = (document.getElementById('regPass2').value || '').trim();
     var err = document.getElementById('regError');
     function fail(msg){ if (err) { err.textContent = msg; err.classList.add('show'); } }
-    if (!window.ccFirebaseBackend) return fail('Нет подключения к Firebase. Проверьте интернет.');
+    if (!window.ccSupabase) return fail('Нет подключения к Supabase. Проверьте интернет.');
     if (!login || login.length < 3) return fail('Логин минимум 3 символа');
     if (!/^[a-z0-9_]+$/.test(login)) return fail('Логин: только латиница, цифры и _');
     if (login === 'admin') return fail('Этот логин занят');
@@ -2785,20 +2724,20 @@ updateCartUI();
     __ccRegisterRequestBusy = true;
     if (err) { err.textContent = 'Создаём аккаунт… Не нажимайте кнопку повторно.'; err.classList.add('show'); }
     try {
-      var result = await window.ccFirebaseBackend.auth.signUp({
+      var result = await window.ccSupabase.auth.signUp({
         email: login + '@users.comcargo.com', password: pass,
         options: { data: { login: login, full_name: name } }
       });
       if (result.error) throw result.error;
       var authUser = result.data && result.data.user;
-      if (!authUser) throw new Error('Firebase не вернул созданный аккаунт.');
-      if (!result.data.session) throw new Error('Аккаунт создан, но вход не выполнен. Проверьте настройки Firebase Authentication.');
+      if (!authUser) throw new Error('Supabase не вернул созданный аккаунт.');
+      if (!result.data.session) throw new Error('Аккаунт создан, но вход не выполнен. Проверьте настройки подтверждения регистрации в Supabase.');
       window.__ccAuthUserId = authUser.id;
-      window.__ccIsFirebaseAdmin = false;
+      window.__ccIsSupabaseAdmin = false;
       var __regCode = '';
       try { __regCode = (typeof window.__ccGenerateCode === 'function') ? await window.__ccGenerateCode() : ''; } catch(eCodeGen) { __regCode = String(Math.floor(10000 + Math.random() * 899999)); }
       var profile = { name: name, phone: (document.getElementById('regHint').value || '').trim(), photo: '', __login: login, uniqueCode: __regCode };
-      var saveProfile = await window.ccFirebaseBackend.from('cc_profiles').upsert({ id: authUser.id, data: profile }, { onConflict: 'id' });
+      var saveProfile = await window.ccSupabase.from('cc_profiles').upsert({ id: authUser.id, data: profile }, { onConflict: 'id' });
       if (saveProfile.error) throw saveProfile.error;
       try { localStorage.setItem('cc_user', login); localStorage.setItem('cc_role', 'user'); localStorage.setItem('cc_user_profile_' + login, JSON.stringify(profile)); } catch(e){}
       window.__ccUserProfile = profile;
@@ -2813,7 +2752,7 @@ updateCartUI();
       if (/already registered|already been registered/i.test(message)) {
         message = 'Этот логин уже зарегистрирован';
       } else if (/email rate limit exceeded|rate.?limit/i.test(message)) {
-        message = 'Сервис авторизации временно ограничил запросы. Не нажимайте регистрацию повторно. Подождите около часа и попробуйте один раз позже. Для постоянного решения настройте SMTP в Firebase: Authentication → SMTP Settings.';
+        message = 'Supabase временно ограничил отправку писем. Не нажимайте регистрацию повторно. Подождите около часа и попробуйте один раз позже. Для постоянного решения настройте SMTP в Supabase: Authentication → SMTP Settings.';
       }
       fail('Ошибка регистрации: ' + message);
     } finally {
@@ -2832,15 +2771,15 @@ updateCartUI();
     if (!phone) return fail('Введите номер телефона');
     if (pass.length < 6) return fail('Новый пароль минимум 6 символов');
     if (pass !== pass2) return fail('Пароли не совпадают');
-    if (!window.ccFirebaseBackend) return fail('Нет подключения к Firebase. Проверьте интернет.');
+    if (!window.ccSupabase) return fail('Нет подключения к Supabase. Проверьте интернет.');
     if (err) { err.textContent = 'Проверяем номер телефона…'; err.classList.add('show'); }
     try {
       // Ищем аккаунт покупателя по логину и сверяем сохранённый номер телефона.
-      var lookup = await window.ccFirebaseBackend.auth.signInWithPassword({
+      var lookup = await window.ccSupabase.auth.signInWithPassword({
         email: login + '@users.comcargo.com', password: '__cc_phone_probe__'
       });
       // Намеренно неверный пароль: нужен только факт существования аккаунта.
-      // Firebase не раскрывает профиль без входа, поэтому проверяем через
+      // Supabase не раскрывает профиль без входа, поэтому проверяем через
       // временный вход невозможно — используем admin API недоступно.
       // Вместо этого: если аккаунт существует, auth вернёт ошибку credentials,
       // если не существует — тоже credentials. Поэтому проверку телефона
@@ -2853,7 +2792,7 @@ updateCartUI();
       // Мы проверяем, что телефон совпадает с сохранённым в профиле,
       // через Edge Function 'cc-recover-password' (серверная проверка).
       try {
-        var result = await window.ccFirebaseBackend.functions.invoke('cc-recover-password', {
+        var result = await window.ccSupabase.functions.invoke('cc-recover-password', {
           body: { login: login, phone: phone, newPassword: pass }
         });
         if (result.error) throw result.error;
@@ -2865,7 +2804,7 @@ updateCartUI();
       } catch (recoverErr) {
         var msg = recoverErr && recoverErr.message ? recoverErr.message : String(recoverErr);
         if (msg.indexOf('Edge Function') >= 0 || msg.indexOf('cc-recover-password') >= 0 || msg.indexOf('Failed to send') >= 0 || msg.indexOf('fetch') >= 0) {
-          fail('Серверная функция восстановления не настроена. Войдите в Firebase → Edge Functions и опубликуйте функцию cc-recover-password (пример в комментарии кода). Либо напишите администратору магазина для сброса пароля.');
+          fail('Серверная функция восстановления не настроена. Войдите в Supabase → Edge Functions и опубликуйте функцию cc-recover-password (пример в комментарии кода). Либо напишите администратору магазина для сброса пароля.');
         } else {
           fail(msg);
         }
@@ -3353,13 +3292,13 @@ updateCartUI();
     // Админ сначала записывает изменение в облако и только после успешного ответа
     // обновляет локальный интерфейс. Так опрос облака не перезапишет действие админа.
     async function saveAdminOrderToCloud(order){
-      if (!window.ccFirebaseBackend || !window.__ccIsFirebaseAdmin || !order || !order.__ccDbId) {
+      if (!window.ccSupabase || !window.__ccIsSupabaseAdmin || !order || !order.__ccDbId) {
         throw new Error('Заказ ещё не загружен из облака. Обновите страницу и повторите.');
       }
       var payload = Object.assign({}, order);
       delete payload.__ccDbId;
       delete payload.__ccRecordKey;
-      var result = await window.ccFirebaseBackend.from('cc_orders')
+      var result = await window.ccSupabase.from('cc_orders')
         .update({data: payload})
         .eq('id', order.__ccDbId)
         .select('id')
@@ -3377,71 +3316,18 @@ updateCartUI();
         for (var k in extra) order[k] = extra[k];
       }
       try {
-        // Сначала сохраняем подтверждение заказа в Firestore.
         await saveAdminOrderToCloud(order);
-
-        // Начисление бонуса выполняется только из админской сессии.
-        // Реестр bonusCreditedOrders защищает от повторного начисления.
-        var statusLower = String(status || '').toLowerCase();
-        var isConfirmedNow = statusLower.indexOf('подтвержд') >= 0 ||
-          statusLower.indexOf('в доставке') >= 0 ||
-          statusLower.indexOf('прибыл') >= 0 ||
-          statusLower.indexOf('доставлен') >= 0;
-        var bonusAmount = Math.round((Number(order.bonusEarned) || 0) * 100) / 100;
-        if (isConfirmedNow && order.bonusPendingApproval === true &&
-            order.paidWith !== 'bonus' && bonusAmount > 0 && order.bonusCredited !== true) {
-          var buyerId = String(order.__ccUserId || '');
-          var buyerLogin = String(order.user || '').trim().toLowerCase();
-          if (!buyerId && buyerLogin && window.__ccUserCodeMap && window.__ccUserCodeMap.idByLogin) {
-            buyerId = String(window.__ccUserCodeMap.idByLogin[buyerLogin] || '');
-          }
-          if (!buyerId) throw new Error('Заказ подтверждён, но не найден Firebase UID покупателя. Бонус не начислен.');
-          var buyerRes = await window.ccFirebaseBackend.from('cc_profiles')
-            .select('id,data').eq('id', buyerId).maybeSingle();
-          if (buyerRes.error) throw buyerRes.error;
-          if (!buyerRes.data) throw new Error('Профиль покупателя не найден. Бонус не начислен.');
-          var buyerData = Object.assign({}, buyerRes.data.data || {});
-          var credited = Array.isArray(buyerData.bonusCreditedOrders)
-            ? buyerData.bonusCreditedOrders.map(String) : [];
-          var bonusKey = String(order.__ccDbId || order.__ccRecordKey || order.id || '');
-          if (!bonusKey) throw new Error('Не найден ID заказа для защиты от повторного начисления.');
-          if (credited.indexOf(bonusKey) < 0) {
-            var oldBonus = Math.round((Number(buyerData.bonusBonus) || 0) * 100) / 100;
-            buyerData.bonusBonus = Math.round((oldBonus + bonusAmount) * 100) / 100;
-            credited.push(bonusKey);
-            buyerData.bonusCreditedOrders = credited.slice(-1000);
-            var bonusSave = await window.ccFirebaseBackend.from('cc_profiles')
-              .upsert({id: buyerId, data: buyerData});
-            if (bonusSave.error) throw bonusSave.error;
-            var bonusVerify = await window.ccFirebaseBackend.from('cc_profiles')
-              .select('id,data').eq('id', buyerId).maybeSingle();
-            if (bonusVerify.error) throw bonusVerify.error;
-            var verifiedData = bonusVerify.data && bonusVerify.data.data ? bonusVerify.data.data : {};
-            var verifiedKeys = Array.isArray(verifiedData.bonusCreditedOrders)
-              ? verifiedData.bonusCreditedOrders.map(String) : [];
-            if (verifiedKeys.indexOf(bonusKey) < 0 ||
-                Math.round((Number(verifiedData.bonusBonus) || 0) * 100) !== Math.round(buyerData.bonusBonus * 100)) {
-              throw new Error('Firebase не подтвердил начисление бонуса. Проверьте баланс перед повторной попыткой.');
-            }
-          }
-          order.bonusCredited = true;
-          order.bonusPendingApproval = false;
-          await saveAdminOrderToCloud(order);
-        }
-
         arr[oi] = order;
         persistLocalOrders(arr);
         if (typeof updateOrdersBadge === 'function') updateOrdersBadge();
         renderAdminOrders();
-        var msg = '✓ Статус сохранён в облаке: ' + status +
-          (order.bonusCredited ? ' · бонус покупателю начислен' : '');
+        var msg = '✓ Статус сохранён в облаке: ' + status;
         if (typeof toast === 'function') toast(msg);
         else alert(msg);
         return true;
       } catch(err) {
         var message = err && err.message ? err.message : String(err);
-        alert('Не удалось полностью выполнить действие: ' + message);
-        // Даже если статус успел сохраниться, не скрываем заказ и не сообщаем об успешном бонусе.
+        alert('Не удалось изменить заказ в облаке: ' + message);
         return false;
       }
     }
@@ -3451,15 +3337,6 @@ updateCartUI();
       return;
     }
     function esc(s){ return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;'); }
-
-    // Сохраняем раскрытые заказы при периодическом обновлении списка из Firebase.
-    var __openedOrderIds = {};
-    el.querySelectorAll('.prod-row').forEach(function(row){
-      var details = row.querySelector('.cc-order-details');
-      if (details && details.style.display !== 'none') {
-        __openedOrderIds[String(row.getAttribute('data-order-id') || '')] = true;
-      }
-    });
 
     // Сортируем: активные заявки на возврат сверху, затем остальные (новые сверху)
     var sorted = orders.map(function(o, idx){ return { o: o, idx: idx }; }).sort(function(a, b){
@@ -3476,13 +3353,6 @@ updateCartUI();
     el.innerHTML = sorted.map(function(item){
       var o = item.o;
       var realIndex = item.idx;
-      var __profileMap = window.__ccUserCodeMap || {};
-      var __orderLogin = String(o.user || '').trim().toLowerCase();
-      var __orderUid = String(o.__ccUserId || (__profileMap.idByLogin && __profileMap.idByLogin[__orderLogin]) || '');
-      var __buyerProfile = (__profileMap.dataById && __profileMap.dataById[__orderUid]) ||
-        (__profileMap.dataById && __profileMap.dataById[(__profileMap.idByLogin || {})[__orderLogin]]) || {};
-      var __buyerName = String(o.buyerName || __buyerProfile.name || __buyerProfile.fullName || __buyerProfile.displayName || '');
-      var __buyerPhone = String(o.buyerPhone || __buyerProfile.phone || __buyerProfile.telephone || __buyerProfile.mobile || '');
       var st = o.status || 'Ожидает отправки';
       var sl = st.toLowerCase();
       var isReturnClosed = sl.indexOf('возврат подтвержд') >= 0 || sl.indexOf('закрыт') >= 0;
@@ -3525,11 +3395,11 @@ updateCartUI();
           (o.returnClosedAt || o.confirmedAt ? '<div style="font-weight:400;font-size:12px;margin-top:4px;opacity:.9;">' + (o.returnClosedAt || o.confirmedAt) + '</div>' : '') +
           '</div>';
       }
-      return '<div class="prod-row" data-order-id="' + esc(o.__ccDbId || o.id || realIndex) + '" style="flex-direction:column;align-items:stretch;' + (isReturn ? 'background:#fff5f8;border:1.5px solid #f8bbd0;border-radius:12px;padding:12px;margin-bottom:10px;' : '') + '">' +
+      return '<div class="prod-row" style="flex-direction:column;align-items:stretch;' + (isReturn ? 'background:#fff5f8;border:1.5px solid #f8bbd0;border-radius:12px;padding:12px;margin-bottom:10px;' : '') + '">' +
         '<div class="prod-info" style="width:100%;">' +
           '<div class="t" style="display:flex;align-items:center;justify-content:space-between;gap:8px;"><span>Заказ #' + (o.id ? String(o.id).slice(-6) : (realIndex+1)) + ' · ' + (o.user || 'гость') + '</span><button type="button" class="admin-btn secondary small cc-order-toggle" aria-expanded="false" style="flex:none;">Открыть ▾</button></div>' +
           '<div class="cc-order-details" data-order-details="' + realIndex + '" style="display:none;margin-top:10px;">' +
-          '<div class="m" style="font-weight:600;color:#333;">👤 ' + esc(__buyerName || 'Имя не указано в профиле') + ' · 📞 ' + esc(__buyerPhone || 'Телефон не указан в профиле') + '</div>' +
+          '<div class="m" style="font-weight:600;color:#333;">👤 ' + (o.buyerName || '—') + ' · 📞 ' + (o.buyerPhone || '—') + '</div>' +
           (function(){
             var __mappedCode = window.__ccUserCodeMap && ((o.__ccUserId && window.__ccUserCodeMap.byId[String(o.__ccUserId)]) || window.__ccUserCodeMap.byLogin[String(o.user || '').trim().toLowerCase()]);
             var __code = String(__mappedCode || o.uniqueCode || '') || '—';
@@ -3589,19 +3459,6 @@ updateCartUI();
           '</div>' +
         '</div></div>';
     }).join('');
-
-    // Возвращаем раскрытое состояние тех же заказов после обновления списка.
-    el.querySelectorAll('.prod-row').forEach(function(row){
-      var orderId = String(row.getAttribute('data-order-id') || '');
-      if (!__openedOrderIds[orderId]) return;
-      var details = row.querySelector('.cc-order-details');
-      var toggle = row.querySelector('.cc-order-toggle');
-      if (details) details.style.display = 'block';
-      if (toggle) {
-        toggle.textContent = 'Закрыть ▴';
-        toggle.setAttribute('aria-expanded', 'true');
-      }
-    });
 
     // Сворачивание/раскрытие подробностей каждого заказа.
     el.querySelectorAll('.cc-order-toggle').forEach(function(btn){
@@ -3692,10 +3549,10 @@ updateCartUI();
         btn.disabled = true;
         btn.textContent = 'Удаление…';
         try {
-          if (!order.__ccDbId || !window.ccFirebaseBackend || !window.__ccIsFirebaseAdmin) {
+          if (!order.__ccDbId || !window.ccSupabase || !window.__ccIsSupabaseAdmin) {
             throw new Error('Нет активного подключения администратора к облачной базе. Заказ не удалён.');
           }
-          var delQuery = window.ccFirebaseBackend.from('cc_orders').delete();
+          var delQuery = window.ccSupabase.from('cc_orders').delete();
           if (order.__ccRecordKey && order.__ccUserId) {
             // Удаляем также возможные дубли этого заказа, но только у того же покупателя.
             delQuery = delQuery.eq('record_key', order.__ccRecordKey).eq('user_id', order.__ccUserId);
@@ -3771,7 +3628,7 @@ updateCartUI();
       };
     });
   }
-  // Сжимаем фото до ~1000px/JPEG 0.75: лёгкий каталог в Firebase,
+  // Сжимаем фото до ~1000px/JPEG 0.75: лёгкий каталог в Supabase,
   // быстрое сохранение и localStorage покупателя не переполняется —
   // товары не исчезают после обновления страницы.
   function compressImage(dataUrl, maxSide, quality, cb){
@@ -4115,11 +3972,11 @@ updateCartUI();
           window.__ccIsFirebaseAdmin = true;
           window.__ccFirebaseAdminUid = fbUser.uid;
           window.__ccLimitedAdmin = localStorage.getItem('cc_limited_admin_mode') === '1';
-          if (window.ccFirebaseBackend) {
-            var sres = await window.ccFirebaseBackend.auth.getSession();
+          if (window.ccSupabase) {
+            var sres = await window.ccSupabase.auth.getSession();
             if (sres.data && sres.data.session && sres.data.session.user && isComCargoAdminId(sres.data.session.user.id)) {
               window.__ccAuthUserId = sres.data.session.user.id;
-              window.__ccIsFirebaseAdmin = true;
+              window.__ccIsSupabaseAdmin = true;
               if (typeof startAdminOrderSync === 'function' && !window.__ccLimitedAdmin) startAdminOrderSync();
             }
           }
@@ -4132,7 +3989,7 @@ updateCartUI();
           if (typeof renderAdminProducts === 'function') renderAdminProducts();
         } catch(e) {
           window.__ccIsFirebaseAdmin = false;
-          window.__ccIsFirebaseAdmin = false;
+          window.__ccIsSupabaseAdmin = false;
           try { localStorage.removeItem('cc_user'); localStorage.removeItem('cc_role'); } catch(clearError){}
           showGuest();
         }
@@ -4141,11 +3998,11 @@ updateCartUI();
       showShop(saved);
       (async function(){
         try {
-          if (!window.ccFirebaseBackend) return;
-          var sres2 = await window.ccFirebaseBackend.auth.getSession();
+          if (!window.ccSupabase) return;
+          var sres2 = await window.ccSupabase.auth.getSession();
           if (sres2.data && sres2.data.session && sres2.data.session.user) {
             window.__ccAuthUserId = sres2.data.session.user.id;
-            window.__ccIsFirebaseAdmin = false;
+            window.__ccIsSupabaseAdmin = false;
             if (typeof startCustomerOrderSync === 'function') startCustomerOrderSync();
           }
         } catch(e){}
@@ -4249,7 +4106,7 @@ updateCartUI();
     try { localStorage.setItem('cc_orders', JSON.stringify(arr)); } catch(e){}
 
     // Синхронизация новых заказов покупателя с облаком.
-    if (window.ccFirebaseBackend && window.__ccAuthUserId && !window.__ccIsFirebaseAdmin && window.__ccCustomerOrderSyncReady) {
+    if (window.ccSupabase && window.__ccAuthUserId && !window.__ccIsSupabaseAdmin && window.__ccCustomerOrderSyncReady) {
       (async function(){
         var login = String(currentLogin() || '').trim().toLowerCase();
         for (var ci = 0; ci < arr.length; ci++) {
@@ -4263,11 +4120,11 @@ updateCartUI();
             // обновление существующего заказа покупателя (статус, оценка, возврат)
             var upPayload = Object.assign({}, co);
             delete upPayload.__ccDbId; delete upPayload.__ccRecordKey; delete upPayload.__ccUserId;
-            var upRes = await window.ccFirebaseBackend.from('cc_orders').update({data: upPayload})
+            var upRes = await window.ccSupabase.from('cc_orders').update({data: upPayload})
               .eq('id', co.__ccDbId).eq('user_id', window.__ccAuthUserId);
             if (upRes.error) {
               window.__ccOrderSyncError = upRes.error.message || String(upRes.error);
-              console.error('[Com Cargo] Не удалось обновить заказ в Firebase:', window.__ccOrderSyncError);
+              console.error('[Com Cargo] Не удалось обновить заказ в Supabase:', window.__ccOrderSyncError);
               if (typeof toast === 'function') toast('Заказ не обновлён в облаке: ' + window.__ccOrderSyncError);
               else if (typeof say === 'function') say('Заказ не обновлён в облаке: ' + window.__ccOrderSyncError);
               return;
@@ -4277,12 +4134,12 @@ updateCartUI();
           var cp = Object.assign({}, co);
           delete cp.__ccDbId; delete cp.__ccRecordKey; delete cp.__ccUserId;
           var key = String(co.id || (Date.now() + '-' + ci));
-          var ins = await window.ccFirebaseBackend.from('cc_orders')
+          var ins = await window.ccSupabase.from('cc_orders')
             .insert({ record_key: key, user_id: window.__ccAuthUserId, data: cp })
             .select('id,record_key,created_at').single();
           if (ins.error) {
             window.__ccOrderSyncError = ins.error.message || String(ins.error);
-            console.error('[Com Cargo] Не удалось сохранить заказ в Firebase:', window.__ccOrderSyncError);
+            console.error('[Com Cargo] Не удалось сохранить заказ в Supabase:', window.__ccOrderSyncError);
             if (typeof toast === 'function') toast('Заказ пока не сохранён в облаке: ' + window.__ccOrderSyncError);
             else if (typeof say === 'function') say('Заказ пока не сохранён в облаке: ' + window.__ccOrderSyncError);
             return;
@@ -4302,22 +4159,22 @@ updateCartUI();
         if (typeof toast === 'function') toast('Ошибка сохранения заказа: ' + window.__ccOrderSyncError);
       });
     } else if (arr.some(function(o){ return o && !o.__ccDbId && String(o.user || '').trim().toLowerCase() === String(currentLogin() || '').trim().toLowerCase(); })) {
-      window.__ccOrderSyncError = 'Нет активной авторизации Firebase для сохранения заказа.';
+      window.__ccOrderSyncError = 'Нет активной авторизации Supabase для сохранения заказа.';
       console.warn('[Com Cargo]', window.__ccOrderSyncError);
       if (typeof toast === 'function') toast(window.__ccOrderSyncError);
     }
 
     // Изменения существующих заказов, сделанные администратором.
-    if (window.ccFirebaseBackend && window.__ccIsFirebaseAdmin && window.__ccAdminOrderSyncReady) {
+    if (window.ccSupabase && window.__ccIsSupabaseAdmin && window.__ccAdminOrderSyncReady) {
       (async function(){
         for (var i = 0; i < arr.length; i++) {
           var order = arr[i];
           if (!order || !order.__ccDbId) continue;
           var payload = Object.assign({}, order);
           delete payload.__ccDbId; delete payload.__ccRecordKey;
-          var result = await window.ccFirebaseBackend.from('cc_orders').update({data: payload}).eq('id', order.__ccDbId);
+          var result = await window.ccSupabase.from('cc_orders').update({data: payload}).eq('id', order.__ccDbId);
           if (result.error) {
-            console.warn('[Com Cargo] Не удалось сохранить заказ в Firebase:', result.error.message || result.error);
+            console.warn('[Com Cargo] Не удалось сохранить заказ в Supabase:', result.error.message || result.error);
             if (typeof toast === 'function') toast('Не удалось обновить заказ в облаке: ' + result.error.message);
             break;
           }
@@ -4339,7 +4196,7 @@ updateCartUI();
     var all = getOrders();
     return all.filter(function(o){
       if (!o) return false;
-      // Основная привязка — неизменяемый UUID аккаунта Firebase.
+      // Основная привязка — неизменяемый UUID аккаунта Supabase.
       if (authId && o.__ccUserId) return String(o.__ccUserId) === authId;
       // Совместимость со старыми локальными заказами до их загрузки из облака.
       var ou = String(o.user || '').trim().toLowerCase();
@@ -4554,10 +4411,10 @@ updateCartUI();
     found.returnDeadline = Date.now() + 60 * 60 * 1000; // через 1 час кнопка возврата исчезнет
     found.receivedByUser = true;
     arr[foundIndex] = found;
-    if (window.ccFirebaseBackend && window.__ccAuthUserId && found.__ccDbId) {
+    if (window.ccSupabase && window.__ccAuthUserId && found.__ccDbId) {
       var payload = Object.assign({}, found);
       delete payload.__ccDbId; delete payload.__ccRecordKey;
-      window.ccFirebaseBackend.from('cc_orders').update({data: payload})
+      window.ccSupabase.from('cc_orders').update({data: payload})
         .eq('id', found.__ccDbId).eq('user_id', window.__ccAuthUserId)
         .select('id').maybeSingle()
         .then(function(result){
@@ -4824,9 +4681,9 @@ updateCartUI();
         errMsg = window.__ccUserProfile.photo ? 'Фото не сохранено (мало места). Имя и телефон сохранены.' : '';
       } catch(e2) {}
     }
-    if (window.ccFirebaseBackend && window.__ccAuthUserId && !window.__ccIsFirebaseAdmin) {
+    if (window.ccSupabase && window.__ccAuthUserId && !window.__ccIsSupabaseAdmin) {
       var cloudProfile = { name: window.__ccUserProfile.name, phone: window.__ccUserProfile.phone, photo: window.__ccUserProfile.photo, __login: login };
-      window.ccFirebaseBackend.from('cc_profiles').upsert({ id: window.__ccAuthUserId, data: cloudProfile }, { onConflict: 'id' })
+      window.ccSupabase.from('cc_profiles').upsert({ id: window.__ccAuthUserId, data: cloudProfile }, { onConflict: 'id' })
         .then(function(r){ if (r.error) console.warn('[Com Cargo] Ошибка сохранения профиля:', r.error.message); });
     }
     return { ok: ok, error: errMsg };
@@ -4887,7 +4744,7 @@ updateCartUI();
     try {
       var __codeEl = document.getElementById('profUniqueCode');
       if (__codeEl) __codeEl.textContent = p.uniqueCode || '—';
-      if (!p.uniqueCode && window.ccFirebaseBackend && window.__ccAuthUserId && !window.__ccIsFirebaseAdmin && typeof window.__ccEnsureUniqueCode === 'function') {
+      if (!p.uniqueCode && window.ccSupabase && window.__ccAuthUserId && !window.__ccIsSupabaseAdmin && typeof window.__ccEnsureUniqueCode === 'function') {
         window.__ccEnsureUniqueCode(p, window.__ccAuthUserId);
       }
     } catch(e){}
@@ -4950,10 +4807,10 @@ updateCartUI();
         if ((newLogin !== oldLogin || newPass) && !currentPass) return fail('Для смены логина или пароля введите текущий пароль.');
         if (newPass && newPass.length < 6) return fail('Новый пароль должен содержать минимум 6 символов.');
         if (newPass !== repeatPass) return fail('Новый пароль и повтор не совпадают.');
-        if (!window.ccFirebaseBackend || !window.__ccAuthUserId) return fail('Нет активного соединения с аккаунтом Firebase. Выйдите и войдите снова.');
+        if (!window.ccSupabase || !window.__ccAuthUserId) return fail('Нет активного соединения с аккаунтом Supabase. Выйдите и войдите снова.');
         saveBtn.disabled = true; saveBtn.textContent = 'Сохраняем…';
         try {
-          var auth = window.ccFirebaseBackend.auth;
+          var auth = window.ccSupabase.auth;
           var sessionResult = await auth.getSession();
           var sessionUser = sessionResult.data && sessionResult.data.session && sessionResult.data.session.user;
           if (!sessionUser) throw new Error('Сессия закончилась. Войдите в аккаунт заново.');
@@ -4968,7 +4825,7 @@ updateCartUI();
           }
           var loginChanged = newLogin !== oldLogin;
           if (loginChanged) {
-            // Меняем email-идентификатор, сохраняя тот же UUID Firebase.
+            // Меняем email-идентификатор, сохраняя тот же UUID Supabase.
             // Поэтому строки профиля и заказов с user_id не теряются и не требуют переноса.
             var emailUpdate = await auth.updateUser({email:newLogin + '@users.comcargo.com'});
             if (emailUpdate.error) throw emailUpdate.error;
@@ -4976,14 +4833,14 @@ updateCartUI();
             if (updatedEmail && updatedEmail.toLowerCase() === (newLogin + '@users.comcargo.com')) {
               try { localStorage.setItem('cc_user', newLogin); } catch(e){}
             } else {
-              throw new Error('Firebase принял запрос на смену логина, но требует подтверждение email. Проверьте настройки подтверждения email в Firebase: для внутренних логинов вида @users.comcargo.com подтверждение по почте недоступно. Логин пока оставлен прежним.');
+              throw new Error('Supabase принял запрос на смену логина, но требует подтверждение email. Проверьте настройки подтверждения email в Supabase: для внутренних логинов вида @users.comcargo.com подтверждение по почте недоступно. Логин пока оставлен прежним.');
             }
           }
           var savedLogin = loginChanged ? newLogin : oldLogin;
           var __keptBonus = (typeof window.__ccGetBonus === 'function') ? window.__ccGetBonus() : ((window.__ccUserProfile && window.__ccUserProfile.bonusBonus) || 0);
           var __keptCode = (typeof loadUserProfile === 'function') ? String(loadUserProfile().uniqueCode || '') : '';
           var profile = {name:name, phone:phone, photo:photo, __login:savedLogin, bonusBonus:__keptBonus, uniqueCode:__keptCode};
-          var profileSave = await window.ccFirebaseBackend.from('cc_profiles').upsert({id:window.__ccAuthUserId, data:profile}, {onConflict:'id'});
+          var profileSave = await window.ccSupabase.from('cc_profiles').upsert({id:window.__ccAuthUserId, data:profile}, {onConflict:'id'});
           if (profileSave.error) throw profileSave.error;
           window.__ccUserProfile = profile;
           try {
@@ -5011,7 +4868,7 @@ updateCartUI();
     if (profileLogout) profileLogout.onclick = async function(){
       if (!confirm('Выйти из аккаунта? Корзина и текущая сессия будут очищены.')) return;
       profileLogout.disabled = true;
-      try { if(window.ccFirebaseBackend) await window.ccFirebaseBackend.auth.signOut(); } catch(e) { console.warn('Firebase signOut:',e); }
+      try { if(window.ccSupabase) await window.ccSupabase.auth.signOut(); } catch(e) { console.warn('Supabase signOut:',e); }
       try { localStorage.removeItem('cc_user'); localStorage.removeItem('cc_role'); localStorage.removeItem('cc_limited_admin_mode'); localStorage.removeItem('cc_cart'); localStorage.removeItem('cart'); } catch(e){}
       window.__ccUserProfile = null; window.__ccAuthUserId = null; window.__ccCustomerOrderSyncReady = false;
       try { if(typeof cart !== 'undefined') cart=[]; if(typeof updateCartUI==='function') updateCartUI(); } catch(e){}
@@ -5087,20 +4944,20 @@ updateCartUI();
   window.getOrders = getOrders;
   window.getUserOrders = getUserOrders;
 
-  // ===== Автообновление заказов из Firebase (каждые 2 секунды) =====
+  // ===== Автообновление заказов из Supabase (каждые 2 секунды) =====
   // Админ видит все заказы, покупатель — только свои. Статусы, отмены
   // и удаления, сделанные админом, мгновенно доходят до покупателя.
   function startAdminOrderSync(){
-    if (!window.ccFirebaseBackend) return;
+    if (!window.ccSupabase) return;
     if (window.__ccAdminOrdersTimer) clearInterval(window.__ccAdminOrdersTimer);
     window.__ccAdminOrderSyncReady = true;
     window.__ccAdminOrdersBusy = false;
     window.__ccAdminOrdersSig = '';
     window.__ccAdminOrdersTimer = setInterval(async function(){
-      if (!window.__ccIsFirebaseAdmin || !window.__ccAdminOrderSyncReady || window.__ccAdminOrdersBusy || document.hidden) return;
+      if (!window.__ccIsSupabaseAdmin || !window.__ccAdminOrderSyncReady || window.__ccAdminOrdersBusy || document.hidden) return;
       window.__ccAdminOrdersBusy = true;
       try {
-        var latest = await window.ccFirebaseBackend.from('cc_orders').select('id,record_key,data,created_at,user_id').order('created_at', {ascending:false});
+        var latest = await window.ccSupabase.from('cc_orders').select('id,record_key,data,created_at,user_id').order('created_at', {ascending:false});
         if (latest.error) throw latest.error;
         var fresh = (latest.data || []).map(function(row){
           var item = row && row.data && typeof row.data === 'object' ? row.data : null;
@@ -5126,8 +4983,8 @@ updateCartUI();
   window.startAdminOrderSync = startAdminOrderSync;
 
   function startCustomerOrderSync(){
-    if (!window.ccFirebaseBackend) return;
-    if (!window.__ccAuthUserId || window.__ccIsFirebaseAdmin) return;
+    if (!window.ccSupabase) return;
+    if (!window.__ccAuthUserId || window.__ccIsSupabaseAdmin) return;
     if (window.__ccCustomerOrderSyncTimer) clearInterval(window.__ccCustomerOrderSyncTimer);
     window.__ccCustomerOrderSyncReady = true;
     window.__ccCustomerOrderSyncBusy = false;
@@ -5136,7 +4993,7 @@ updateCartUI();
       if (!window.__ccAuthUserId || window.__ccCustomerOrderSyncBusy || document.hidden) return;
       window.__ccCustomerOrderSyncBusy = true;
       try {
-        var res = await window.ccFirebaseBackend.from('cc_orders')
+        var res = await window.ccSupabase.from('cc_orders')
           .select('id,record_key,data,created_at,user_id')
           .eq('user_id', window.__ccAuthUserId)
           .order('created_at', {ascending:false});
@@ -5419,13 +5276,13 @@ updateCartUI();
         else orders = JSON.parse(localStorage.getItem('cc_orders') || '[]');
       } catch(e) { orders = []; }
       if (!Array.isArray(orders)) orders = [];
-      // Создаём заказ непосредственно в Firebase и ждём подтверждения сервера.
+      // Создаём заказ непосредственно в Supabase и ждём подтверждения сервера.
       // Покупателю показываем успешное оформление только после записи в облако.
-      if (!window.ccFirebaseBackend || !window.__ccAuthUserId || window.__ccIsFirebaseAdmin) {
+      if (!window.ccSupabase || !window.__ccAuthUserId || window.__ccIsSupabaseAdmin) {
         throw new Error('Нет активной авторизации покупателя в облачной базе. Войдите заново.');
       }
       var cloudPayload = Object.assign({}, order);
-      var cloudInsert = await window.ccFirebaseBackend.from('cc_orders')
+      var cloudInsert = await window.ccSupabase.from('cc_orders')
         .insert({
           record_key: String(order.id),
           user_id: window.__ccAuthUserId,
@@ -5520,13 +5377,13 @@ updateCartUI();
     }
   }
 
-  // Сообщения хранятся в общей таблице Firebase, а не только на устройстве покупателя.
+  // Сообщения хранятся в общей таблице Supabase, а не только на устройстве покупателя.
   async function refreshMessagesFromCloud() {
-    if (!window.ccFirebaseBackend || !window.__ccAuthUserId) return loadMessages();
-    var query = window.ccFirebaseBackend.from('cc_messages')
+    if (!window.ccSupabase || !window.__ccAuthUserId) return loadMessages();
+    var query = window.ccSupabase.from('cc_messages')
       .select('id,user_id,user_label,data,created_at')
       .order('created_at', {ascending:true});
-    if (!window.__ccIsFirebaseAdmin) query = query.eq('user_id', window.__ccAuthUserId);
+    if (!window.__ccIsSupabaseAdmin) query = query.eq('user_id', window.__ccAuthUserId);
     var result = await query;
     if (result.error) throw result.error;
     var rows = result.data || [];
@@ -5709,7 +5566,7 @@ updateCartUI();
     var photos = (window.__helpPhotos || []).slice();
     if (!text && !photos.length) { alert('Напишите сообщение или прикрепите фото'); return; }
     if (text && text.length < 3 && !photos.length) { alert('Сообщение слишком короткое'); return; }
-    if (!window.ccFirebaseBackend || !window.__ccAuthUserId || window.__ccIsFirebaseAdmin) {
+    if (!window.ccSupabase || !window.__ccAuthUserId || window.__ccIsSupabaseAdmin) {
       alert('Войдите в магазин под аккаунтом покупателя, чтобы отправить сообщение.'); return;
     }
     var user = '';
@@ -5721,7 +5578,7 @@ updateCartUI();
       type: window.__helpType || null, orderId: window.__helpOrderId || null
     };
     try {
-      var saved = await window.ccFirebaseBackend.from('cc_messages').insert({
+      var saved = await window.ccSupabase.from('cc_messages').insert({
         user_id: window.__ccAuthUserId,
         user_label: user,
         data: msg
@@ -5799,7 +5656,7 @@ updateCartUI();
     var arr = loadMessages();
     var found = arr.find(function(m){ return String(m.id) === String(id); });
     if (!found) { alert('Сообщение не найдено. Обновите список сообщений.'); return; }
-    if (!window.ccFirebaseBackend || !window.__ccIsFirebaseAdmin || !found._dbId) {
+    if (!window.ccSupabase || !window.__ccIsSupabaseAdmin || !found._dbId) {
       alert('Не удалось определить облачное сообщение. Обновите список и повторите.'); return;
     }
     var updated = Object.assign({}, found, {
@@ -5808,7 +5665,7 @@ updateCartUI();
       status: 'replied'
     });
     try {
-      var result = await window.ccFirebaseBackend.from('cc_messages')
+      var result = await window.ccSupabase.from('cc_messages')
         .update({data: updated})
         .eq('id', found._dbId)
         .select('id');
@@ -5893,7 +5750,7 @@ updateCartUI();
   setInterval(function(){
     var adminWrap = document.getElementById('adminWrap');
     var messagesPanel = document.getElementById('apanel-messages');
-    if (window.__ccIsFirebaseAdmin && adminWrap && adminWrap.classList.contains('show') &&
+    if (window.__ccIsSupabaseAdmin && adminWrap && adminWrap.classList.contains('show') &&
         messagesPanel && messagesPanel.classList.contains('active')) {
       refreshMessagesFromCloud().then(renderAdminMessages).catch(function(e){
         console.warn('[Com Cargo] Автообновление сообщений:', e.message || e);
@@ -5901,15 +5758,15 @@ updateCartUI();
     }
   }, 10000);
 
-  // Загружаем общий каталог и настройки из Firebase после инициализации интерфейса.
+  // Загружаем общий каталог и настройки из Supabase после инициализации интерфейса.
   // Локальный кэш остаётся резервом при отсутствии интернета.
   (async function(){
-    if (!window.ccFirebaseBackend) return;
+    if (!window.ccSupabase) return;
     try {
       // Каталог загружается только через refreshSharedCatalog ниже.
       // Это исключает гонку двух независимых запросов, которые могли
       // перезаписывать PRODUCTS данными разного времени.
-      var settingsRes = await window.ccFirebaseBackend.from('cc_settings').select('data').eq('id', 1).maybeSingle();
+      var settingsRes = await window.ccSupabase.from('cc_settings').select('data').eq('id', 1).maybeSingle();
       if (settingsRes.error) throw settingsRes.error;
       if (settingsRes.data && settingsRes.data.data && typeof settingsRes.data.data === 'object') {
         window.__ccSettings = settingsRes.data.data;
@@ -6006,7 +5863,7 @@ updateCartUI();
       if (settingsSyncBusy || document.visibilityState === 'hidden') return;
       settingsSyncBusy = true;
       try {
-        var result = await window.ccFirebaseBackend.from('cc_settings').select('data').eq('id', 1).maybeSingle();
+        var result = await window.ccSupabase.from('cc_settings').select('data').eq('id', 1).maybeSingle();
         if (result.error) throw result.error;
         var shared = result.data && result.data.data;
         if (!shared || typeof shared !== 'object') return;
@@ -6039,10 +5896,10 @@ updateCartUI();
       window.ccFirestore.collection('cc_products').onSnapshot(refreshSharedCatalog, function(e){ console.warn('[Com Cargo] Firestore realtime:', e.message || e); });
     } catch(e) { console.warn('[Com Cargo] Firestore realtime недоступен, используется автообновление.'); }
     try {
-      if (window.ccFirebaseBackend) window.ccFirebaseBackend.channel('cc-store-live-settings')
+      if (window.ccSupabase) window.ccSupabase.channel('cc-store-live-settings')
         .on('postgres_changes', {event: '*', schema: 'public', table: 'cc_settings'}, refreshSharedSettings)
         .subscribe(function(status){ if (status === 'SUBSCRIBED') refreshSharedSettings(); });
-    } catch(e) { console.warn('[Com Cargo] Firebase settings realtime недоступен.'); }
+    } catch(e) { console.warn('[Com Cargo] Supabase settings realtime недоступен.'); }
   })();
 
   setTimeout(function(){ if (typeof updateHelpBadge === 'function') updateHelpBadge(); }, 500);
@@ -6248,7 +6105,7 @@ updateCartUI();
     overlay.classList.remove('show');
     if (!confirm('Выйти из аккаунта? Корзина и текущая сессия будут очищены.')) return;
     (async function(){
-      try { if(window.ccFirebaseBackend) await window.ccFirebaseBackend.auth.signOut(); } catch(e) { console.warn(e); }
+      try { if(window.ccSupabase) await window.ccSupabase.auth.signOut(); } catch(e) { console.warn(e); }
       try { localStorage.removeItem('cc_user'); localStorage.removeItem('cc_role'); localStorage.removeItem('cc_limited_admin_mode'); localStorage.removeItem('cc_cart'); localStorage.removeItem('cart'); } catch(e){}
       try { if(typeof cart !== 'undefined') cart=[]; if(typeof updateCartUI==='function') updateCartUI(); } catch(e){}
       window.__ccAuthUserId = null; window.__ccUserProfile = null; window.__ccCustomerOrderSyncReady = false;
@@ -6513,8 +6370,8 @@ updateCartUI();
     p.__login = login;
     try { if (login) localStorage.setItem('cc_user_profile_' + login, JSON.stringify(p)); } catch(e){}
     // Сразу сохраняем баланс в облако, чтобы он был виден на любом устройстве
-    if (window.ccFirebaseBackend && window.__ccAuthUserId && !window.__ccIsFirebaseAdmin) {
-      window.ccFirebaseBackend.from('cc_profiles').upsert({ id: window.__ccAuthUserId, data: Object.assign({}, p, {
+    if (window.ccSupabase && window.__ccAuthUserId && !window.__ccIsSupabaseAdmin) {
+      window.ccSupabase.from('cc_profiles').upsert({ id: window.__ccAuthUserId, data: Object.assign({}, p, {
         bonusBonus: p.bonusBonus, __login: login
       }) }, { onConflict: 'id' }).then(function(r){
         if (r.error) console.warn('[Com Cargo] Баланс бонусов не сохранён в облако:', r.error.message);
@@ -6526,10 +6383,82 @@ updateCartUI();
   // Начисление бонуса после подтверждения. Реестр в профиле не даёт
   // повторно начислить бонус за тот же заказ после обновления/повторного входа.
   var bonusAwardBusy = false;
-  // Начисление выполняется только администратором в applyStatus().
-  // Покупательская сессия не меняет bonusBonus/bonusCreditedOrders.
-  window.__ccProcessConfirmedBonuses = async function(){
-    return;
+  window.__ccProcessConfirmedBonuses = async function(orderList){
+    if (bonusAwardBusy || !window.ccSupabase || !window.__ccAuthUserId || window.__ccIsSupabaseAdmin) return;
+    if (!Array.isArray(orderList) || !orderList.length) return;
+    var eligible = orderList.filter(function(o){
+      if (!o || o.bonusPendingApproval !== true || !(Number(o.bonusEarned) > 0)) return false;
+      if (o.paidWith === 'bonus') return false;
+      var status = String(o.status || '').toLowerCase();
+      if (status.indexOf('отмен') >= 0 && !o.confirmedAt) return false;
+      return !!o.confirmedAt ||
+        status.indexOf('подтвержд') >= 0 ||
+        status.indexOf('в доставке') >= 0 ||
+        status.indexOf('прибыл') >= 0 ||
+        status.indexOf('доставлен') >= 0;
+    });
+    if (!eligible.length) return;
+    bonusAwardBusy = true;
+    try {
+      var authId = window.__ccAuthUserId;
+      var login = '';
+      try { login = (localStorage.getItem('cc_user') || '').trim().toLowerCase(); } catch(e){}
+      var profileResult = await window.ccSupabase.from('cc_profiles')
+        .select('data').eq('id', authId).maybeSingle();
+      if (profileResult.error) throw profileResult.error;
+      var profile = Object.assign({}, (profileResult.data && profileResult.data.data) || ensureProfile());
+      var credited = Array.isArray(profile.bonusCreditedOrders) ? profile.bonusCreditedOrders.map(String) : [];
+      var freshAwards = [];
+      eligible.forEach(function(o){
+        var key = String(o.__ccDbId || o.__ccRecordKey || o.id || '');
+        if (!key || credited.indexOf(key) >= 0) return;
+        credited.push(key);
+        freshAwards.push({order:o, key:key});
+      });
+      if (!freshAwards.length) return;
+
+      var oldBalanceRaw = profile.bonusBonus;
+      var oldBalance = Math.round((Number(oldBalanceRaw) || 0) * 100) / 100;
+      var addAmount = freshAwards.reduce(function(sum, item){
+        return sum + Math.round((Number(item.order.bonusEarned) || BONUS_PER_ORDER) * 100) / 100;
+      }, 0);
+      profile.bonusBonus = Math.round((oldBalance + addAmount) * 100) / 100;
+      profile.bonusCreditedOrders = credited.slice(-1000);
+      if (login) profile.__login = login;
+
+      // Сохраняем профиль через тот же upsert, который уже используется
+      // магазином для записи баланса. Фильтр по JSON-полю старого баланса
+      // мог вернуть 0 строк без явной ошибки — из-за этого бонус не попадал
+      // покупателю. Перед записью профиль читается из облака выше, поэтому
+      // сохраняем все его поля, а не только сумму бонуса.
+      var saved = await window.ccSupabase.from('cc_profiles')
+        .upsert({id: authId, data: profile}, {onConflict: 'id'});
+      if (saved.error) throw saved.error;
+
+      // Проверяем фактическую запись. Не показываем начисление, пока
+      // Supabase не подтвердит новый баланс и идентификаторы заказов.
+      var verify = await window.ccSupabase.from('cc_profiles')
+        .select('data').eq('id', authId).maybeSingle();
+      if (verify.error) throw verify.error;
+      var verifiedProfile = verify.data && verify.data.data ? verify.data.data : null;
+      var verifiedKeys = verifiedProfile && Array.isArray(verifiedProfile.bonusCreditedOrders)
+        ? verifiedProfile.bonusCreditedOrders.map(String) : [];
+      var allVerified = freshAwards.every(function(item){ return verifiedKeys.indexOf(item.key) >= 0; });
+      if (!verifiedProfile || !allVerified || Math.round((Number(verifiedProfile.bonusBonus) || 0) * 100) !== Math.round(profile.bonusBonus * 100)) {
+        throw new Error('Supabase не подтвердил сохранение бонусного баланса. Повторная проверка выполнится автоматически.');
+      }
+      profile = Object.assign({}, verifiedProfile);
+
+      window.__ccUserProfile = profile;
+      try { if (login) localStorage.setItem('cc_user_profile_' + login, JSON.stringify(profile)); } catch(e){}
+      freshAwards.forEach(function(item){ item.order.bonusCredited = true; });
+      if (typeof window.__ccUpdateBonusUI === 'function') window.__ccUpdateBonusUI();
+      if (typeof toast === 'function') toast('🎁 Бонус +' + money(addAmount) + ' зачислен на ваш баланс');
+    } catch(err) {
+      console.warn('[Com Cargo] Не удалось начислить бонус за подтверждённый заказ:', err && err.message ? err.message : err);
+    } finally {
+      bonusAwardBusy = false;
+    }
   };
 
   window.__ccUpdateBonusUI = function(){
@@ -6605,8 +6534,50 @@ updateCartUI();
 
 
 
+<!--
+  Edge Function для восстановления пароля (Supabase → Edge Functions → New Function → имя: cc-recover-password):
+
+  import { createClient } from 'https://esm.sh/@supabase/supabase-js@2'
+
+  Deno.serve(async (req) => {
+    try {
+      const { login, phone, newPassword } = await req.json()
+      if (!login || !phone || !newPassword) {
+        return new Response(JSON.stringify({ ok: false, error: 'Заполните все поля' }), { status: 400 })
+      }
+      const supabase = createClient(
+        Deno.env.get('SUPABASE_URL') ?? '',
+        Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? ''
+      )
+      const email = String(login).trim().toLowerCase() + '@users.comcargo.com'
+      const { data: userData, error: userErr } = await supabase.auth.admin.listUsers()
+      if (userErr) throw userErr
+      const user = (userData.users || []).find(u => u.email === email)
+      if (!user) return new Response(JSON.stringify({ ok: false, error: 'Аккаунт не найден' }), { status: 404 })
+      const { data: prof } = await supabase.from('cc_profiles').select('data').eq('id', user.id).maybeSingle()
+      const savedPhone = prof && prof.data && prof.data.phone ? String(prof.data.phone).replace(/\D/g, '') : ''
+      const givenPhone = String(phone).replace(/\D/g, '')
+      if (!savedPhone || savedPhone !== givenPhone) {
+        return new Response(JSON.stringify({ ok: false, error: 'Номер телефона не совпадает с сохранённым' }), { status: 403 })
+      }
+      const { error: updErr } = await supabase.auth.admin.updateUserById(user.id, { password: newPassword })
+      if (updErr) throw updErr
+      return new Response(JSON.stringify({ ok: true }))
+    } catch (e) {
+      return new Response(JSON.stringify({ ok: false, error: e.message }), { status: 500 })
+    }
+  })
+-->
+
+
 <script>
-/* Серверные функции будут перенесены в Firebase Cloud Functions отдельно. */
+/*
+SUPABASE EDGE FUNCTION: cc-admin-change-user-code
+Актуальный исходный код находится в отдельном файле index.ts.
+Секреты SUPABASE_URL и SUPABASE_SERVICE_ROLE_KEY задаются в настройках Edge Function;
+service_role никогда не вставлять в HTML.
+*/
+
 /* ===== Уникальный код покупателя (5–6 цифр) + автоудаление доставленных заказов через 1 час ===== */
 (function(){
   function parseCcDateLocal(s){
@@ -6624,8 +6595,8 @@ updateCartUI();
       var max = len === 5 ? 99999 : 999999;
       var code = String(Math.floor(min + Math.random() * (max - min + 1)));
       try {
-        if (!window.ccFirebaseBackend) return code;
-        var res = await window.ccFirebaseBackend.from('cc_profiles').select('id').eq('data->>uniqueCode', code).limit(1);
+        if (!window.ccSupabase) return code;
+        var res = await window.ccSupabase.from('cc_profiles').select('id').eq('data->>uniqueCode', code).limit(1);
         if (res.error) throw res.error;
         if (!res.data || !res.data.length) return code;
       } catch(e) { return code; }
@@ -6636,12 +6607,12 @@ updateCartUI();
   /* --- гарантия наличия кода у покупателя: создаёт при первом входе --- */
   window.__ccEnsureUniqueCode = async function(profile, authId){
     try {
-      if (!window.ccFirebaseBackend || !authId) return null;
+      if (!window.ccSupabase || !authId) return null;
       var prof = profile || {};
       if (prof.uniqueCode && /^\d{5,6}$/.test(String(prof.uniqueCode))) return String(prof.uniqueCode);
       var code = await window.__ccGenerateCode();
       var data = Object.assign({}, prof, { uniqueCode: code });
-      var save = await window.ccFirebaseBackend.from('cc_profiles').upsert({ id: authId, data: data }, { onConflict: 'id' });
+      var save = await window.ccSupabase.from('cc_profiles').upsert({ id: authId, data: data }, { onConflict: 'id' });
       if (save.error) throw save.error;
       window.__ccUserProfile = data;
       var login = '';
@@ -6662,8 +6633,8 @@ updateCartUI();
   window.__ccRefreshCodeMap = async function(force){
     try {
       if (!force && Date.now() - lastMapFetch < 10000) return;
-      if (!window.ccFirebaseBackend || !window.__ccIsFirebaseAdmin) return;
-      var res = await window.ccFirebaseBackend.from('cc_profiles').select('id,data');
+      if (!window.ccSupabase || !window.__ccIsSupabaseAdmin) return;
+      var res = await window.ccSupabase.from('cc_profiles').select('id,data');
       if (res.error) return;
       lastMapFetch = Date.now();
       var map = { byLogin: {}, byId: {}, idByLogin: {}, dataById: {} };
@@ -6677,11 +6648,6 @@ updateCartUI();
       });
       window.__ccUserCodeMap = map;
       window.__ccCodeMapLoaded = true;
-      var __ordersPanel = document.getElementById('apanel-orders');
-      if (__ordersPanel && __ordersPanel.classList.contains('active') &&
-          window.__ccIsFirebaseAdmin && typeof renderAdminOrders === 'function') {
-        renderAdminOrders();
-      }
     } catch(e) { console.warn('[Com Cargo] Карта кодов:', e.message || e); }
   };
 
@@ -6701,25 +6667,14 @@ updateCartUI();
           alert('Такой код уже есть у другого покупателя. Придумайте другой.'); return;
         }
       }
-      if (!window.ccFirebaseBackend || !window.__ccIsFirebaseAdmin) throw new Error('Нет подтверждённой сессии администратора.');
-      // Firebase Spark: администратор с custom claim admin=true обновляет профиль напрямую.
-      // Firestore Rules разрешают isAdmin() изменять cc_profiles.
-      var profileRes = await window.ccFirebaseBackend.from('cc_profiles')
-        .select('id,data').eq('id', userId).maybeSingle();
-      if (profileRes.error) throw profileRes.error;
-      if (!profileRes.data) throw new Error('Профиль покупателя не найден в Firebase.');
-      var profileData = Object.assign({}, profileRes.data.data || {});
-      profileData.uniqueCode = v;
-      if (login) profileData.__login = login;
-      var save = await window.ccFirebaseBackend.from('cc_profiles')
-        .upsert({id: userId, data: profileData});
+      if (!window.ccSupabase || !window.__ccIsSupabaseAdmin) throw new Error('Нет подтверждённой сессии администратора.');
+      // Изменение выполняется серверной Edge Function с service role,
+      // потому что RLS запрещает обычному клиенту upsert в cc_profiles.
+      var save = await window.ccSupabase.functions.invoke('cc-admin-change-user-code', {
+        body: { userId: userId, login: login, uniqueCode: v }
+      });
       if (save.error) throw save.error;
-      var verifyCode = await window.ccFirebaseBackend.from('cc_profiles')
-        .select('id,data').eq('id', userId).maybeSingle();
-      if (verifyCode.error) throw verifyCode.error;
-      if (!verifyCode.data || String((verifyCode.data.data || {}).uniqueCode || '') !== v) {
-        throw new Error('Firebase не подтвердил сохранение нового кода.');
-      }
+      if (!save.data || save.data.ok !== true) throw new Error((save.data && save.data.error) || 'Сервер не подтвердил сохранение кода.');
       await window.__ccRefreshCodeMap(true);
       // Обновляем код и в уже созданных заказах в локальном кэше,
       // чтобы старое значение заказа не перекрывало новый код профиля.
@@ -6742,10 +6697,10 @@ updateCartUI();
   /* --- автоудаление доставленных заказов через 1 час (серверное удаление через Edge Function) --- */
   window.__ccPurgeBusy = false;
   window.__ccPurgeDelivered = async function(){
-    if (!window.ccFirebaseBackend || !window.__ccIsFirebaseAdmin || window.__ccPurgeBusy) return;
+    if (!window.ccSupabase || !window.__ccIsSupabaseAdmin || window.__ccPurgeBusy) return;
     window.__ccPurgeBusy = true;
     try {
-      var result = await window.ccFirebaseBackend.functions.invoke('cc-admin-change-user-code', {
+      var result = await window.ccSupabase.functions.invoke('cc-admin-change-user-code', {
         body: { action: 'purge-delivered' }
       });
       if (result.error) throw result.error;
@@ -6779,7 +6734,7 @@ updateCartUI();
   /* периодическая очистка и обновление кодов, пока открыта админ-панель */
   setInterval(function(){
     var aw = document.getElementById('adminWrap');
-    if (aw && aw.classList.contains('show') && window.__ccIsFirebaseAdmin) {
+    if (aw && aw.classList.contains('show') && window.__ccIsSupabaseAdmin) {
       window.__ccPurgeDelivered();
       window.__ccRefreshCodeMap();
     }
