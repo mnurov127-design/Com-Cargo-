@@ -2721,6 +2721,7 @@ updateCartUI();
       window.__ccOrders = [];
       if (err) err.classList.remove('show');
       showShop(user);
+      if (typeof startCustomerOrderSync === 'function') startCustomerOrderSync();
       if (typeof applyProfileToUI === 'function') applyProfileToUI();
       if (typeof toast === 'function') toast('Добро пожаловать!');
     } catch (authError) {
@@ -2777,6 +2778,7 @@ updateCartUI();
       window.__ccCustomerOrderSyncReady = false;
       if (err) err.classList.remove('show');
       showShop(login);
+      if (typeof startCustomerOrderSync === 'function') startCustomerOrderSync();
       if (typeof applyProfileToUI === 'function') applyProfileToUI();
       if (typeof toast === 'function') toast('Регистрация успешна! Добро пожаловать!');
     } catch (e) {
@@ -5041,7 +5043,7 @@ updateCartUI();
   window.startAdminOrderSync = startAdminOrderSync;
 
   function startCustomerOrderSync(){
-    if (!window.__ccLegacyBackendDisabled) return;
+    if (!window.ccFirestore || !window.ccFirebaseAuth || !window.ccFirebaseAuth.currentUser) return;
     if (!window.__ccAuthUserId || window.__ccIsLegacyAdmin) return;
     if (window.__ccCustomerOrderSyncTimer) clearInterval(window.__ccCustomerOrderSyncTimer);
     window.__ccCustomerOrderSyncReady = true;
@@ -5051,25 +5053,25 @@ updateCartUI();
       if (!window.__ccAuthUserId || window.__ccCustomerOrderSyncBusy || document.hidden) return;
       window.__ccCustomerOrderSyncBusy = true;
       try {
-        var res = await window.__ccLegacyBackendDisabled.from('cc_orders')
-          .select('id,record_key,data,created_at,user_id')
-          .eq('user_id', window.__ccAuthUserId)
-          .order('created_at', {ascending:false});
-        if (res.error) throw res.error;
-        var fresh = (res.data || []).map(function(row){
-          var item = row && row.data && typeof row.data === 'object' ? row.data : null;
+        var snap = await window.ccFirestore.collection('cc_orders')
+          .where('user_id', '==', window.__ccAuthUserId).get();
+        var fresh = (snap.docs || []).map(function(doc){
+          var row = doc.data() || {};
+          var item = row.data && typeof row.data === 'object' ? Object.assign({}, row.data) : null;
           if (!item) return null;
-          item.__ccDbId = row.id;
-          item.__ccRecordKey = row.record_key || String(item.id || row.id);
-          if (row.created_at) { item.createdAtIso = row.created_at; item.date = new Date(row.created_at).toLocaleString('ru'); }
+          item.__ccDbId = doc.id;
+          item.__ccRecordKey = row.record_key || String(item.id || doc.id);
+          item.__ccUserId = row.user_id || window.__ccAuthUserId;
+          if (row.created_at && row.created_at.toDate) {
+            var created = row.created_at.toDate();
+            item.createdAtIso = created.toISOString();
+            item.date = created.toLocaleString('ru');
+          }
           return item;
-        }).filter(Boolean);
-        // Начисляем бонус только после подтверждения заказа администратором.
+        }).filter(Boolean).sort(function(a,b){ return Number(b.id||0)-Number(a.id||0); });
         if (typeof window.__ccProcessConfirmedBonuses === 'function') {
           await window.__ccProcessConfirmedBonuses(fresh);
         }
-        // Облачная база — единственный источник истины для истории заказов.
-        // Не подмешиваем старые локальные копии: иначе удалённый заказ мог бы появиться снова.
         var sig = JSON.stringify(fresh);
         if (sig !== window.__ccCustomerOrderSyncSig) {
           window.__ccCustomerOrderSyncSig = sig;
@@ -5082,7 +5084,7 @@ updateCartUI();
           }
         }
       } catch(err) {
-        console.warn('[Com Cargo] Не удалось обновить заказы:', err.message || err);
+        console.warn('[Com Cargo] Не удалось обновить заказы из Firestore:', err.message || err);
       } finally {
         window.__ccCustomerOrderSyncBusy = false;
       }
@@ -5334,29 +5336,27 @@ updateCartUI();
         else orders = JSON.parse(localStorage.getItem('cc_orders') || '[]');
       } catch(e) { orders = []; }
       if (!Array.isArray(orders)) orders = [];
-      // Создаём заказ непосредственно в старую базу и ждём подтверждения сервера.
-      // Покупателю показываем успешное оформление только после записи в облако.
-      if (!window.__ccLegacyBackendDisabled || !window.__ccAuthUserId || window.__ccIsLegacyAdmin) {
-        throw new Error('Нет активной авторизации покупателя в облачной базе. Войдите заново.');
+      // Создаём заказ в Firestore. Старая база Supabase здесь не используется.
+      if (!window.ccFirebaseReady || !window.ccFirebaseAuth || !window.ccFirebaseAuth.currentUser ||
+          !window.ccFirestore || !window.__ccAuthUserId ||
+          window.ccFirebaseAuth.currentUser.uid !== window.__ccAuthUserId ||
+          window.__ccIsLegacyAdmin) {
+        throw new Error('Нет активной авторизации покупателя в Firebase. Войдите заново.');
       }
       var cloudPayload = Object.assign({}, order);
-      var cloudInsert = await window.__ccLegacyBackendDisabled.from('cc_orders')
-        .insert({
-          record_key: String(order.id),
-          user_id: window.__ccAuthUserId,
-          data: cloudPayload
-        })
-        .select('id,record_key,created_at')
-        .single();
-      if (cloudInsert.error) throw cloudInsert.error;
-      if (!cloudInsert.data || !cloudInsert.data.id) throw new Error('Облачная база не подтвердила создание заказа.');
-      order.__ccDbId = cloudInsert.data.id;
-      order.__ccRecordKey = cloudInsert.data.record_key || String(order.id);
+      var cloudInsertRef = await window.ccFirestore.collection('cc_orders').add({
+        record_key: String(order.id),
+        user_id: window.__ccAuthUserId,
+        login: String(user || '').trim().toLowerCase(),
+        data: cloudPayload,
+        created_at: firebase.firestore.FieldValue.serverTimestamp()
+      });
+      if (!cloudInsertRef || !cloudInsertRef.id) throw new Error('Firestore не подтвердил создание заказа.');
+      order.__ccDbId = cloudInsertRef.id;
+      order.__ccRecordKey = String(order.id);
       order.__ccUserId = window.__ccAuthUserId;
-      if (cloudInsert.data.created_at) {
-        order.createdAtIso = cloudInsert.data.created_at;
-        order.date = new Date(cloudInsert.data.created_at).toLocaleString('ru');
-      }
+      order.createdAtIso = new Date().toISOString();
+      order.date = new Date().toLocaleString('ru');
       orders.push(order);
       window.__ccOrders = orders;
       try { localStorage.setItem('cc_orders', JSON.stringify(orders)); } catch(e){}
