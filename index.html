@@ -5336,17 +5336,29 @@ updateCartUI();
         else orders = JSON.parse(localStorage.getItem('cc_orders') || '[]');
       } catch(e) { orders = []; }
       if (!Array.isArray(orders)) orders = [];
-      // Создаём заказ в Firestore. Старая база Supabase здесь не используется.
-      if (!window.ccFirebaseReady || !window.ccFirebaseAuth || !window.ccFirebaseAuth.currentUser ||
-          !window.ccFirestore || !window.__ccAuthUserId ||
-          window.ccFirebaseAuth.currentUser.uid !== window.__ccAuthUserId ||
-          window.__ccIsLegacyAdmin) {
-        throw new Error('Нет активной авторизации покупателя в Firebase. Войдите заново.');
+      // Firebase Auth currentUser — основной источник UID покупателя.
+      // Не блокируем заказ из-за устаревшего window.__ccAuthUserId.
+      if (!window.ccFirebaseReady || !window.ccFirebaseAuth || !window.ccFirestore) {
+        throw new Error('Firebase не подключён. Обновите страницу и войдите заново.');
       }
+      var buyerAuthUser = window.ccFirebaseAuth.currentUser;
+      if (!buyerAuthUser) {
+        throw new Error('Сессия покупателя Firebase не активна. Выйдите из аккаунта и войдите снова.');
+      }
+      var buyerRole = '';
+      try { buyerRole = localStorage.getItem('cc_role') || ''; } catch(e){}
+      if (buyerRole === 'admin') {
+        throw new Error('Откройте аккаунт покупателя, чтобы оформить заказ.');
+      }
+      await buyerAuthUser.getIdToken();
+      var buyerUid = buyerAuthUser.uid;
+      if (!buyerUid) throw new Error('Firebase не вернул UID покупателя. Войдите заново.');
+      window.__ccAuthUserId = buyerUid;
+      window.__ccIsLegacyAdmin = false;
       var cloudPayload = Object.assign({}, order);
       var cloudInsertRef = await window.ccFirestore.collection('cc_orders').add({
         record_key: String(order.id),
-        user_id: window.__ccAuthUserId,
+        user_id: buyerUid,
         login: String(user || '').trim().toLowerCase(),
         data: cloudPayload,
         created_at: firebase.firestore.FieldValue.serverTimestamp()
@@ -5354,7 +5366,7 @@ updateCartUI();
       if (!cloudInsertRef || !cloudInsertRef.id) throw new Error('Firestore не подтвердил создание заказа.');
       order.__ccDbId = cloudInsertRef.id;
       order.__ccRecordKey = String(order.id);
-      order.__ccUserId = window.__ccAuthUserId;
+      order.__ccUserId = buyerUid;
       order.createdAtIso = new Date().toISOString();
       order.date = new Date().toLocaleString('ru');
       orders.push(order);
