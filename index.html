@@ -1986,16 +1986,16 @@ updateCartUI();
     return Object.assign({}, base);
   }
   async function saveSettings(s){
+    var user = await requireFirebaseAdminSession();
     var next = Object.assign({}, DEFAULT_SETTINGS, s || {});
-    if (!window.__ccLegacyBackendDisabled || !window.__ccIsLegacyAdmin) {
-      throw new Error('Нет подтверждённой авторизации администратора в старую базу. Войдите в админ-панель заново.');
-    }
-    // Read latest shared settings first, then merge only the fields being edited.
-    var current = await window.__ccLegacyBackendDisabled.from('cc_settings').select('data').eq('id', 1).maybeSingle();
-    if (current.error) throw current.error;
-    var shared = Object.assign({}, (current.data && current.data.data) || {}, next);
-    var saved = await window.__ccLegacyBackendDisabled.from('cc_settings').upsert({id: 1, data: shared, updated_at: new Date().toISOString()});
-    if (saved.error) throw saved.error;
+    var ref = window.ccFirestore.collection('cc_settings').doc('store');
+    var current = await ref.get();
+    var currentData = current.exists ? (current.data() || {}) : {};
+    var shared = Object.assign({}, currentData, window.__ccSettings || {}, next);
+    await ref.set(Object.assign({}, shared, {
+      updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+      updatedBy: user.uid
+    }), {merge:true});
     window.__ccSettings = Object.assign({}, shared);
     try { localStorage.setItem('cc_settings', JSON.stringify(shared)); } catch(e){}
     try { localStorage.setItem('cc_settings_account', shared.account || ''); } catch(e){}
@@ -2031,34 +2031,25 @@ updateCartUI();
     return def.slice();
   }
   async function saveAddresses(arr){
+    var user = await requireFirebaseAdminSession();
     if (!Array.isArray(arr)) arr = [];
     arr = arr.map(function(a){ return Object.assign({}, a); });
+    var ref = window.ccFirestore.collection('cc_settings').doc('store');
+    var current = await ref.get();
+    var shared = Object.assign({}, current.exists ? (current.data() || {}) : {}, window.__ccSettings || {});
+    shared.addresses = arr.slice();
+    await ref.set(Object.assign({}, shared, {
+      updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+      updatedBy: user.uid
+    }), {merge:true});
     window.__ccAddresses = arr.slice();
+    window.__ccSettings = shared;
     try { localStorage.setItem('cc_addresses', JSON.stringify(arr)); } catch(e){}
     try { localStorage.setItem('cc_address', JSON.stringify(arr[0] || {})); } catch(e){}
-    // Сначала подтверждаем запись в общей базе; только после этого показываем успех.
-    if (!window.__ccLegacyBackendDisabled || !window.__ccIsLegacyAdmin) {
-      throw new Error('Нет подтверждённой авторизации администратора в старую базу. Войдите в админ-панель заново.');
-    }
-    try {
-      var current = await window.__ccLegacyBackendDisabled.from('cc_settings').select('data').eq('id', 1).maybeSingle();
-      if (current.error) throw current.error;
-      var shared = Object.assign({}, (current.data && current.data.data) || window.__ccSettings || {});
-      shared.addresses = arr.slice();
-      var saved = await window.__ccLegacyBackendDisabled.from('cc_settings').upsert({
-        id: 1, data: shared, updated_at: new Date().toISOString()
-      });
-      if (saved.error) throw saved.error;
-      window.__ccSettings = shared;
-      try { localStorage.setItem('cc_settings', JSON.stringify(shared)); } catch(e){}
-      if (typeof window.ccRefreshSharedSettings === 'function') await window.ccRefreshSharedSettings();
-      console.log('[Com Cargo] Общий адрес сохранён и опубликован');
-      return true;
-    } catch(err) {
-      console.error('[Com Cargo] Не удалось сохранить общий адрес:', err.message || err);
-      alert('Не удалось обновить адрес у покупателей: ' + (err.message || err));
-      throw err;
-    }
+    try { localStorage.setItem('cc_settings', JSON.stringify(shared)); } catch(e){}
+    if (typeof window.ccRefreshSharedSettings === 'function') await window.ccRefreshSharedSettings();
+    console.log('[Com Cargo] Общий адрес сохранён в Firebase Firestore');
+    return true;
   }
   function loadAddress(){
     var arr = loadAddresses();
@@ -5840,15 +5831,12 @@ updateCartUI();
   // Загружаем общий каталог и настройки из старую базу после инициализации интерфейса.
   // Локальный кэш остаётся резервом при отсутствии интернета.
   (async function(){
-    if (!window.__ccLegacyBackendDisabled) return;
+    if (!window.ccFirestore) return;
     try {
-      // Каталог загружается только через refreshSharedCatalog ниже.
-      // Это исключает гонку двух независимых запросов, которые могли
-      // перезаписывать PRODUCTS данными разного времени.
-      var settingsRes = await window.__ccLegacyBackendDisabled.from('cc_settings').select('data').eq('id', 1).maybeSingle();
-      if (settingsRes.error) throw settingsRes.error;
-      if (settingsRes.data && settingsRes.data.data && typeof settingsRes.data.data === 'object') {
-        window.__ccSettings = settingsRes.data.data;
+      // Каталог загружается отдельно; общие реквизиты и адреса читаются из Firestore.
+      var settingsSnap = await window.ccFirestore.collection('cc_settings').doc('store').get();
+      if (settingsSnap.exists && settingsSnap.data() && typeof settingsSnap.data() === 'object') {
+        window.__ccSettings = settingsSnap.data();
         if (Array.isArray(window.__ccSettings.addresses)) {
           window.__ccAddresses = window.__ccSettings.addresses.slice();
           try {
@@ -5942,9 +5930,8 @@ updateCartUI();
       if (settingsSyncBusy || document.visibilityState === 'hidden') return;
       settingsSyncBusy = true;
       try {
-        var result = await window.__ccLegacyBackendDisabled.from('cc_settings').select('data').eq('id', 1).maybeSingle();
-        if (result.error) throw result.error;
-        var shared = result.data && result.data.data;
+        var snap = await window.ccFirestore.collection('cc_settings').doc('store').get();
+        var shared = snap.exists ? snap.data() : null;
         if (!shared || typeof shared !== 'object') return;
         var signature = JSON.stringify(shared);
         if (signature === lastAddressJson) return;
