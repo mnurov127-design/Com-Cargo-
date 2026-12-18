@@ -1997,6 +1997,7 @@ updateCartUI();
       updatedBy: user.uid
     }), {merge:true});
     window.__ccSettings = Object.assign({}, shared);
+    window.__ccSettingsFormDirty = false;
     try { localStorage.setItem('cc_settings', JSON.stringify(shared)); } catch(e){}
     try { localStorage.setItem('cc_settings_account', shared.account || ''); } catch(e){}
     if (typeof window.ccRefreshSharedSettings === 'function') await window.ccRefreshSharedSettings();
@@ -3220,6 +3221,7 @@ updateCartUI();
   }
 
   function fillSettingsForm(){
+    window.__ccSettingsFormDirty = false;
     var s = loadSettings();
     document.getElementById('setShopName').value = s.shopName || '';
     document.getElementById('setPhone').value = s.phone || '';
@@ -5926,6 +5928,15 @@ updateCartUI();
     window.ccCatalogRefreshTimer = setInterval(refreshSharedCatalog, 3000);
     var lastAddressJson = '';
     var settingsSyncBusy = false;
+    window.__ccSettingsFormDirty = false;
+    ['setShopName','setPhone','setBank','setAccount','setWallet','setRecipient','setWhatsApp','setTelegram'].forEach(function(id){
+      var field = document.getElementById(id);
+      if (field && !field.__ccDirtyListenerAdded) {
+        field.__ccDirtyListenerAdded = true;
+        field.addEventListener('input', function(){ window.__ccSettingsFormDirty = true; });
+        field.addEventListener('change', function(){ window.__ccSettingsFormDirty = true; });
+      }
+    });
     async function refreshSharedSettings(){
       if (settingsSyncBusy || document.visibilityState === 'hidden') return;
       settingsSyncBusy = true;
@@ -5948,7 +5959,7 @@ updateCartUI();
           if (typeof renderCartAddress === 'function') renderCartAddress();
         }
         try { localStorage.setItem('cc_settings', signature); } catch(e){}
-        if (typeof fillSettingsForm === 'function' && document.getElementById('adminWrap') && document.getElementById('adminWrap').classList.contains('show')) fillSettingsForm();
+        if (!window.__ccSettingsFormDirty && typeof fillSettingsForm === 'function' && document.getElementById('adminWrap') && document.getElementById('adminWrap').classList.contains('show')) fillSettingsForm();
       } catch(e) { console.warn('[Com Cargo] Обновление настроек магазина:', e.message || e); }
       finally { settingsSyncBusy = false; }
     }
