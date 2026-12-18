@@ -2623,59 +2623,36 @@ updateCartUI();
         window.__ccFirebaseAdminUid = firebaseUser.uid;
         window.__ccLimitedAdmin = (adminAuthEmail === 'admin@comcargo.shop');
 
-        // Сохраняем совместимость с существующими разделами старую базу.
-        // Если пароль/аккаунт совпадает в старую базу, заказы и настройки продолжат работать.
+        // Все заказы администратора загружаются из Firestore.
         window.__ccIsLegacyAdmin = false;
-        window.__ccAuthUserId = null;
+        window.__ccAuthUserId = firebaseUser.uid;
         try {
-          var legacyAuth = await window.__ccLegacyBackendDisabled.auth.signInWithPassword({ email: adminAuthEmail, password: pass });
-          if (!legacyAuth.error && legacyAuth.data && legacyAuth.data.user && isComCargoAdminId(legacyAuth.data.user.id)) {
-            window.__ccIsLegacyAdmin = true;
-            window.__ccAuthUserId = legacyAuth.data.user.id;
-          }
-        } catch(legacyError) { console.warn('[Com Cargo] старую базу admin session not available:', legacyError.message || legacyError); }
-
-        try {
-          localStorage.setItem('cc_user', 'admin');
-          localStorage.setItem('cc_role', 'admin');
-          localStorage.setItem('cc_limited_admin_mode', window.__ccLimitedAdmin ? '1' : '0');
-        } catch(e){}
-
-        var adminCatalog = await loadCloudProducts();
-        PRODUCTS.splice(0, PRODUCTS.length);
-        adminCatalog.forEach(function(item){ PRODUCTS.push(item); });
-        try { localStorage.setItem('cc_products', JSON.stringify(PRODUCTS)); } catch(cacheError){}
-        if (typeof renderCategories === 'function') renderCategories();
-        if (typeof renderGrid === 'function') renderGrid();
-        if (typeof renderAdminProducts === 'function') renderAdminProducts();
-        if (err) err.classList.remove('show');
-        showAdmin();
-
-        if (window.__ccIsLegacyAdmin && !window.__ccLimitedAdmin) {
-          try {
-            var remoteOrders = await window.__ccLegacyBackendDisabled.from('cc_orders').select('id, record_key, data, created_at, user_id').order('created_at', {ascending: false});
-            if (remoteOrders.error) throw remoteOrders.error;
-            var cloudList = (remoteOrders.data || []).map(function(row){
-              var item = row && row.data && typeof row.data === 'object' ? row.data : null;
-              if (!item) return null;
-              item.__ccDbId = row.id;
-              item.__ccRecordKey = row.record_key || String(item.id || row.id);
-              item.__ccUserId = row.user_id || null;
-              if (row.created_at) { item.createdAtIso = row.created_at; item.date = new Date(row.created_at).toLocaleString('ru'); }
-              return item;
-            }).filter(Boolean);
-            window.__ccOrders = cloudList;
-            window.__ccAdminOrdersSig = JSON.stringify(cloudList);
-            try { localStorage.setItem('cc_orders', window.__ccAdminOrdersSig); } catch(cacheErr){}
-            window.__ccAdminOrderSyncReady = true;
-            if (typeof renderAdminOrders === 'function') renderAdminOrders();
-            if (typeof startAdminOrderSync === 'function') startAdminOrderSync();
-          } catch(orderLoadError) {
-            window.__ccAdminOrderSyncReady = false;
-            console.warn('[Com Cargo] Не удалось загрузить облачные заказы:', orderLoadError.message || orderLoadError);
-          }
-        } else if (!window.__ccLimitedAdmin && typeof say === 'function') {
-          say('Вход в товары выполнен через Firebase. Для управления заказами и настройками требуется также действующая сессия старую базу администратора.');
+          var remoteOrders = await window.ccFirestore.collection('cc_orders').orderBy('created_at', 'desc').get();
+          var cloudList = (remoteOrders.docs || []).map(function(doc){
+            var row = doc.data() || {};
+            var item = row.data && typeof row.data === 'object' ? Object.assign({}, row.data) : null;
+            if (!item) return null;
+            item.__ccDbId = doc.id;
+            item.__ccRecordKey = row.record_key || String(item.id || doc.id);
+            item.__ccUserId = row.user_id || null;
+            if (row.created_at && row.created_at.toDate) {
+              var created = row.created_at.toDate();
+              item.createdAtIso = created.toISOString();
+              item.date = created.toLocaleString('ru');
+            }
+            return item;
+          }).filter(Boolean);
+          window.__ccOrders = cloudList;
+          window.__ccAdminOrdersSig = JSON.stringify(cloudList);
+          try { localStorage.setItem('cc_orders', window.__ccAdminOrdersSig); } catch(cacheErr){}
+          window.__ccAdminOrderSyncReady = true;
+          await window.__ccRefreshCodeMap();
+          if (typeof renderAdminOrders === 'function') renderAdminOrders();
+          if (typeof startAdminOrderSync === 'function') startAdminOrderSync();
+        } catch(orderLoadError) {
+          window.__ccAdminOrderSyncReady = false;
+          console.warn('[Com Cargo] Не удалось загрузить заказы из Firestore:', orderLoadError.message || orderLoadError);
+          if (typeof say === 'function') say('Не удалось загрузить заказы из Firestore: ' + (orderLoadError.message || orderLoadError));
         }
       } catch (authError) {
         window.__ccIsFirebaseAdmin = false;
@@ -3277,6 +3254,55 @@ updateCartUI();
     ed.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
+  // Firebase-only: карта уникальных кодов покупателей для админ-панели.
+  window.__ccUserCodeMap = window.__ccUserCodeMap || { byId:{}, byLogin:{}, idByLogin:{} };
+  window.__ccRefreshCodeMap = async function(){
+    await requireFirebaseAdminSession();
+    var snap = await window.ccFirestore.collection('cc_profiles').get();
+    var map = { byId:{}, byLogin:{}, idByLogin:{} };
+    (snap.docs || []).forEach(function(doc){
+      var row = doc.data() || {};
+      var profile = row.data && typeof row.data === 'object' ? row.data : row;
+      var login = String(row.login || profile.__login || '').trim().toLowerCase();
+      var code = String(profile.uniqueCode || row.uniqueCode || '');
+      if (code) map.byId[doc.id] = code;
+      if (login) { map.idByLogin[login] = doc.id; if (code) map.byLogin[login] = code; }
+    });
+    window.__ccUserCodeMap = map;
+    return map;
+  };
+  window.adminChangeUserCode = async function(login, uid){
+    try {
+      await requireFirebaseAdminSession();
+      var targetUid = String(uid || (window.__ccUserCodeMap && window.__ccUserCodeMap.idByLogin[String(login||'').trim().toLowerCase()]) || '');
+      if (!targetUid) throw new Error('Не найден UID покупателя. Обновите список заказов.');
+      var profileRef = window.ccFirestore.collection('cc_profiles').doc(targetUid);
+      var snap = await profileRef.get();
+      if (!snap.exists) throw new Error('Профиль покупателя не найден в Firestore.');
+      var row = snap.data() || {};
+      var profile = row.data && typeof row.data === 'object' ? Object.assign({}, row.data) : Object.assign({}, row);
+      var currentCode = String(profile.uniqueCode || '');
+      var nextCode = prompt('Введите новый уникальный код покупателя:', currentCode);
+      if (nextCode === null) return;
+      nextCode = String(nextCode).trim();
+      if (!nextCode) throw new Error('Код не может быть пустым.');
+      if (nextCode.length > 32) throw new Error('Код слишком длинный (максимум 32 символа).');
+      profile.uniqueCode = nextCode;
+      await profileRef.set({
+        uid: targetUid,
+        login: String(row.login || login || profile.__login || '').trim().toLowerCase(),
+        data: profile,
+        updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+      }, { merge:true });
+      await window.__ccRefreshCodeMap();
+      if (typeof renderAdminOrders === 'function') renderAdminOrders();
+      if (typeof toast === 'function') toast('Уникальный код покупателя сохранён ✓');
+      else alert('Уникальный код покупателя сохранён.');
+    } catch(e) {
+      alert('Не удалось изменить код покупателя: ' + (e.message || e));
+    }
+  };
+
   function renderAdminOrders(){
     var el = document.getElementById('adminOrderList');
     if (!el) return;
@@ -3326,19 +3352,19 @@ updateCartUI();
     // Админ сначала записывает изменение в облако и только после успешного ответа
     // обновляет локальный интерфейс. Так опрос облака не перезапишет действие админа.
     async function saveAdminOrderToCloud(order){
-      if (!window.__ccLegacyBackendDisabled || !window.__ccIsLegacyAdmin || !order || !order.__ccDbId) {
-        throw new Error('Заказ ещё не загружен из облака. Обновите страницу и повторите.');
-      }
+      await requireFirebaseAdminSession();
+      if (!order || !order.__ccDbId) throw new Error('Заказ ещё не загружен из Firestore. Обновите страницу и повторите.');
       var payload = Object.assign({}, order);
       delete payload.__ccDbId;
       delete payload.__ccRecordKey;
-      var result = await window.__ccLegacyBackendDisabled.from('cc_orders')
-        .update({data: payload})
-        .eq('id', order.__ccDbId)
-        .select('id')
-        .maybeSingle();
-      if (result.error) throw result.error;
-      if (!result.data) throw new Error('Заказ не найден в облачной базе или нет прав на изменение.');
+      delete payload.__ccUserId;
+      var ref = window.ccFirestore.collection('cc_orders').doc(String(order.__ccDbId));
+      var snap = await ref.get();
+      if (!snap.exists) throw new Error('Заказ не найден в Firestore.');
+      await ref.set({
+        data: payload,
+        updated_at: firebase.firestore.FieldValue.serverTimestamp()
+      }, { merge:true });
       return true;
     }
     async function applyStatus(oi, status, extra){
@@ -3583,21 +3609,12 @@ updateCartUI();
         btn.disabled = true;
         btn.textContent = 'Удаление…';
         try {
-          if (!order.__ccDbId || !window.__ccLegacyBackendDisabled || !window.__ccIsLegacyAdmin) {
-            throw new Error('Нет активного подключения администратора к облачной базе. Заказ не удалён.');
-          }
-          var delQuery = window.__ccLegacyBackendDisabled.from('cc_orders').delete();
-          if (order.__ccRecordKey && order.__ccUserId) {
-            // Удаляем также возможные дубли этого заказа, но только у того же покупателя.
-            delQuery = delQuery.eq('record_key', order.__ccRecordKey).eq('user_id', order.__ccUserId);
-          } else {
-            delQuery = delQuery.eq('id', order.__ccDbId);
-          }
-          var delResult = await delQuery.select('id');
-          if (delResult.error) throw delResult.error;
-          if (!delResult.data || !delResult.data.length) {
-            throw new Error('Заказ не удалён: запись не найдена в облаке или нет прав.');
-          }
+          await requireFirebaseAdminSession();
+          if (!order.__ccDbId) throw new Error('У заказа нет Firestore ID. Обновите список заказов.');
+          var deleteRef = window.ccFirestore.collection('cc_orders').doc(String(order.__ccDbId));
+          var deleteSnap = await deleteRef.get();
+          if (!deleteSnap.exists) throw new Error('Заказ не найден в Firestore.');
+          await deleteRef.delete();
           // Убираем все локальные копии удалённого заказа.
           arr = arr.filter(function(item){
             if (!item) return false;
@@ -4030,14 +4047,29 @@ updateCartUI();
           window.__ccIsFirebaseAdmin = true;
           window.__ccFirebaseAdminUid = fbUser.uid;
           window.__ccLimitedAdmin = localStorage.getItem('cc_limited_admin_mode') === '1';
-          if (window.__ccLegacyBackendDisabled) {
-            var sres = await window.__ccLegacyBackendDisabled.auth.getSession();
-            if (sres.data && sres.data.session && sres.data.session.user && isComCargoAdminId(sres.data.session.user.id)) {
-              window.__ccAuthUserId = sres.data.session.user.id;
-              window.__ccIsLegacyAdmin = true;
-              if (typeof startAdminOrderSync === 'function' && !window.__ccLimitedAdmin) startAdminOrderSync();
+          window.__ccIsLegacyAdmin = false;
+          window.__ccAuthUserId = fbUser.uid;
+          var adminOrdersSnap = await window.ccFirestore.collection('cc_orders').orderBy('created_at','desc').get();
+          window.__ccOrders = (adminOrdersSnap.docs || []).map(function(doc){
+            var row = doc.data() || {};
+            var item = row.data && typeof row.data === 'object' ? Object.assign({}, row.data) : null;
+            if (!item) return null;
+            item.__ccDbId = doc.id;
+            item.__ccRecordKey = row.record_key || String(item.id || doc.id);
+            item.__ccUserId = row.user_id || null;
+            if (row.created_at && row.created_at.toDate) {
+              var created = row.created_at.toDate();
+              item.createdAtIso = created.toISOString();
+              item.date = created.toLocaleString('ru');
             }
-          }
+            return item;
+          }).filter(Boolean);
+          window.__ccAdminOrdersSig = JSON.stringify(window.__ccOrders);
+          try { localStorage.setItem('cc_orders', window.__ccAdminOrdersSig); } catch(cacheErr){}
+          window.__ccAdminOrderSyncReady = true;
+          await window.__ccRefreshCodeMap();
+          if (typeof renderAdminOrders === 'function') renderAdminOrders();
+          if (typeof startAdminOrderSync === 'function' && !window.__ccLimitedAdmin) startAdminOrderSync();
           var adminCatalog = await loadCloudProducts();
           PRODUCTS.splice(0, PRODUCTS.length);
           adminCatalog.forEach(function(item){ PRODUCTS.push(item); });
@@ -5004,28 +5036,31 @@ updateCartUI();
   window.getOrders = getOrders;
   window.getUserOrders = getUserOrders;
 
-  // ===== Автообновление заказов из старую базу (каждые 2 секунды) =====
-  // Админ видит все заказы, покупатель — только свои. Статусы, отмены
-  // и удаления, сделанные админом, мгновенно доходят до покупателя.
+  // ===== Автообновление заказов администратора из Firestore =====
   function startAdminOrderSync(){
-    if (!window.__ccLegacyBackendDisabled) return;
+    if (!window.ccFirestore || !window.__ccIsFirebaseAdmin) return;
     if (window.__ccAdminOrdersTimer) clearInterval(window.__ccAdminOrdersTimer);
     window.__ccAdminOrderSyncReady = true;
     window.__ccAdminOrdersBusy = false;
-    window.__ccAdminOrdersSig = '';
+    window.__ccAdminOrdersSig = window.__ccAdminOrdersSig || '';
     window.__ccAdminOrdersTimer = setInterval(async function(){
-      if (!window.__ccIsLegacyAdmin || !window.__ccAdminOrderSyncReady || window.__ccAdminOrdersBusy || document.hidden) return;
+      if (!window.__ccIsFirebaseAdmin || !window.__ccAdminOrderSyncReady || window.__ccAdminOrdersBusy || document.hidden) return;
       window.__ccAdminOrdersBusy = true;
       try {
-        var latest = await window.__ccLegacyBackendDisabled.from('cc_orders').select('id,record_key,data,created_at,user_id').order('created_at', {ascending:false});
-        if (latest.error) throw latest.error;
-        var fresh = (latest.data || []).map(function(row){
-          var item = row && row.data && typeof row.data === 'object' ? row.data : null;
+        await requireFirebaseAdminSession();
+        var snap = await window.ccFirestore.collection('cc_orders').orderBy('created_at','desc').get();
+        var fresh = (snap.docs || []).map(function(doc){
+          var row = doc.data() || {};
+          var item = row.data && typeof row.data === 'object' ? Object.assign({}, row.data) : null;
           if (!item) return null;
-          item.__ccDbId = row.id;
-          item.__ccRecordKey = row.record_key || String(item.id || row.id);
-          item.__ccUserId = row.user_id || window.__ccAuthUserId || null;
-          if (row.created_at) { item.createdAtIso = row.created_at; item.date = new Date(row.created_at).toLocaleString('ru'); }
+          item.__ccDbId = doc.id;
+          item.__ccRecordKey = row.record_key || String(item.id || doc.id);
+          item.__ccUserId = row.user_id || null;
+          if (row.created_at && row.created_at.toDate) {
+            var created = row.created_at.toDate();
+            item.createdAtIso = created.toISOString();
+            item.date = created.toLocaleString('ru');
+          }
           return item;
         }).filter(Boolean);
         var signature = JSON.stringify(fresh);
@@ -5036,9 +5071,9 @@ updateCartUI();
           if (typeof renderAdminOrders === 'function') renderAdminOrders();
         }
       } catch(refreshErr) {
-        console.warn('[Com Cargo] Не удалось обновить заказы:', refreshErr.message || refreshErr);
+        console.warn('[Com Cargo] Не удалось обновить заказы из Firestore:', refreshErr.message || refreshErr);
       } finally { window.__ccAdminOrdersBusy = false; }
-    }, 2000);
+    }, 3000);
   }
   window.startAdminOrderSync = startAdminOrderSync;
 
