@@ -3269,14 +3269,20 @@ updateCartUI();
   window.__ccRefreshCodeMap = async function(){
     await requireFirebaseAdminSession();
     var snap = await window.ccFirestore.collection('cc_profiles').get();
-    var map = { byId:{}, byLogin:{}, idByLogin:{} };
+    var map = { byId:{}, byLogin:{}, idByLogin:{}, contactById:{}, contactByLogin:{} };
     (snap.docs || []).forEach(function(doc){
       var row = doc.data() || {};
       var profile = row.data && typeof row.data === 'object' ? row.data : row;
       var login = String(row.login || profile.__login || '').trim().toLowerCase();
       var code = String(profile.uniqueCode || row.uniqueCode || '');
+      var contact = { name: String(profile.name || '').trim(), phone: String(profile.phone || '').trim() };
       if (code) map.byId[doc.id] = code;
-      if (login) { map.idByLogin[login] = doc.id; if (code) map.byLogin[login] = code; }
+      if (contact.name || contact.phone) map.contactById[doc.id] = contact;
+      if (login) {
+        map.idByLogin[login] = doc.id;
+        if (code) map.byLogin[login] = code;
+        if (contact.name || contact.phone) map.contactByLogin[login] = contact;
+      }
     });
     window.__ccUserCodeMap = map;
     return map;
@@ -3471,7 +3477,15 @@ updateCartUI();
         '<div class="prod-info" style="width:100%;">' +
           '<div class="t" style="display:flex;align-items:center;justify-content:space-between;gap:8px;"><span>Заказ #' + (o.id ? String(o.id).slice(-6) : (realIndex+1)) + ' · ' + (o.user || 'гость') + '</span><button type="button" class="admin-btn secondary small cc-order-toggle" data-okey="' + esc(__orderKey) + '" aria-expanded="' + (__isOpen ? 'true' : 'false') + '" style="flex:none;">' + (__isOpen ? 'Закрыть ▴' : 'Открыть ▾') + '</button></div>' +
           '<div class="cc-order-details" data-order-details="' + realIndex + '" style="display:' + (__isOpen ? 'block' : 'none') + ';margin-top:10px;">' +
-          '<div class="m" style="font-weight:600;color:#333;">👤 ' + (o.buyerName || '—') + ' · 📞 ' + (o.buyerPhone || '—') + '</div>' +
+          (function(){
+            // Если в самом заказе нет имени/телефона (старые заказы), берём из профиля покупателя.
+            var __cm = window.__ccUserCodeMap || {};
+            var __c = (o.__ccUserId && __cm.contactById && __cm.contactById[String(o.__ccUserId)]) ||
+                      (__cm.contactByLogin && __cm.contactByLogin[String(o.user || '').trim().toLowerCase()]) || {};
+            var __n = o.buyerName || __c.name || '—';
+            var __p = o.buyerPhone || __c.phone || '—';
+            return '<div class="m" style="font-weight:600;color:#333;">👤 ' + esc(__n) + ' · 📞 ' + esc(__p) + '</div>';
+          })() +
           (function(){
             var __mappedCode = window.__ccUserCodeMap && ((o.__ccUserId && window.__ccUserCodeMap.byId[String(o.__ccUserId)]) || window.__ccUserCodeMap.byLogin[String(o.user || '').trim().toLowerCase()]);
             var __code = String(__mappedCode || o.uniqueCode || '') || '—';
@@ -5380,10 +5394,26 @@ updateCartUI();
       } catch(e) {}
 
       var __buyerProfile = (typeof loadUserProfile === 'function') ? loadUserProfile() : {};
+      // Если имя или телефон не найдены локально, берём их из профиля в Firestore.
+      if ((!__buyerProfile.name || !__buyerProfile.phone) && window.ccFirestore && window.ccFirebaseAuth && window.ccFirebaseAuth.currentUser) {
+        try {
+          var __profSnap = await window.ccFirestore.collection('cc_profiles').doc(window.ccFirebaseAuth.currentUser.uid).get();
+          if (__profSnap.exists) {
+            var __profRow = __profSnap.data() || {};
+            var __profData = (__profRow.data && typeof __profRow.data === 'object') ? __profRow.data : __profRow;
+            __buyerProfile = Object.assign({}, __profData, {
+              name: __buyerProfile.name || __profData.name || '',
+              phone: __buyerProfile.phone || __profData.phone || ''
+            });
+          }
+        } catch(profileReadError) {
+          console.warn('[Com Cargo] Не удалось прочитать профиль для заказа:', profileReadError.message || profileReadError);
+        }
+      }
       var order = {
         id: Date.now(),
-        buyerName: (__buyerProfile.name || '').trim(),
-        buyerPhone: (__buyerProfile.phone || '').trim(),
+        buyerName: String(__buyerProfile.name || '').trim(),
+        buyerPhone: String(__buyerProfile.phone || '').trim(),
         date: new Date().toLocaleString('ru'),
         createdAtIso: new Date().toISOString(),
         total: total,
