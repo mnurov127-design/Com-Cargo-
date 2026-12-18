@@ -2080,6 +2080,15 @@ updateCartUI();
       throw new Error('Firebase не подключён. Проверьте интернет и конфигурацию Firebase.');
     }
     var user = window.ccFirebaseAuth.currentUser;
+    if (!user) {
+      // После обновления страницы Firebase восстанавливает сессию асинхронно: ждём до 8 с.
+      user = await new Promise(function(resolve){
+        var done = false, off = null;
+        var finish = function(u){ if (done) return; done = true; try { if (off) off(); } catch(e){} resolve(u || null); };
+        off = window.ccFirebaseAuth.onAuthStateChanged(function(u){ finish(u); });
+        setTimeout(function(){ finish(window.ccFirebaseAuth.currentUser); }, 8000);
+      });
+    }
     if (!user) throw new Error('Войдите в аккаунт администратора Firebase заново.');
     var token = await user.getIdTokenResult(true);
     if (!token || !token.claims || token.claims.admin !== true || token.claims.role !== 'admin') {
@@ -3323,7 +3332,14 @@ updateCartUI();
     var el = document.getElementById('adminOrderList');
     if (!el) return;
     try { if (typeof window.__ccPurgeDelivered === 'function') window.__ccPurgeDelivered(); } catch(e){}
-    try { if (typeof window.__ccRefreshCodeMap === 'function') window.__ccRefreshCodeMap(); } catch(e){}
+    try {
+      if (typeof window.__ccRefreshCodeMap === 'function') {
+        var __mapPromise = window.__ccRefreshCodeMap();
+        if (__mapPromise && typeof __mapPromise.catch === 'function') {
+          __mapPromise.catch(function(mapErr){ console.warn('[Com Cargo] Не удалось обновить карту кодов:', mapErr && mapErr.message || mapErr); });
+        }
+      }
+    } catch(e){}
     var __cardEl = el.parentElement;
     if (__cardEl && !document.getElementById('ccOrderSearch')) {
       var __inp = document.createElement('input');
