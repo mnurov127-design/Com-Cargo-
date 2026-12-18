@@ -4567,28 +4567,26 @@ updateCartUI();
     found.returnDeadline = Date.now() + 60 * 60 * 1000; // через 1 час кнопка возврата исчезнет
     found.receivedByUser = true;
     arr[foundIndex] = found;
-    if (window.__ccLegacyBackendDisabled && window.__ccAuthUserId && found.__ccDbId) {
+    if (window.ccFirestore && window.ccFirebaseAuth && window.ccFirebaseAuth.currentUser && found.__ccDbId) {
       var payload = Object.assign({}, found);
-      delete payload.__ccDbId; delete payload.__ccRecordKey;
-      window.__ccLegacyBackendDisabled.from('cc_orders').update({data: payload})
-        .eq('id', found.__ccDbId).eq('user_id', window.__ccAuthUserId)
-        .select('id').maybeSingle()
-        .then(function(result){
-          if (result.error || !result.data) {
-            toast('Не удалось сохранить получение в облаке: ' + (result.error ? result.error.message : 'запись не обновлена'));
-            return;
-          }
+      delete payload.__ccDbId; delete payload.__ccRecordKey; delete payload.__ccUserId;
+      window.ccFirestore.collection('cc_orders').doc(String(found.__ccDbId)).update({ data: payload })
+        .then(function(){
           window.__ccOrders = arr;
           try { localStorage.setItem('cc_orders', JSON.stringify(arr)); } catch(e){}
           if (typeof toast === 'function') toast('Спасибо! Посылка получена ✓');
           if (typeof openOrdersHistory === 'function') openOrdersHistory('all');
           if (typeof updateOrdersBadge === 'function') updateOrdersBadge();
         }).catch(function(err){
-          toast('Ошибка сохранения получения: ' + (err.message || err));
+          console.error('[Com Cargo] confirmOrderReceived:', err);
+          var denied = err && err.code === 'permission-denied';
+          toast(denied
+            ? 'Firestore не разрешил покупателю изменить заказ (правила доступа).'
+            : 'Ошибка сохранения получения: ' + ((err && err.message) || err));
         });
       return;
     }
-    if (typeof toast === 'function') toast('Не удалось подтвердить получение: нет связи с облачной базой');
+    if (typeof toast === 'function') toast('Не удалось подтвердить получение: войдите в аккаунт заново');
   }
   window.confirmOrderReceived = confirmOrderReceived;
 
@@ -4965,41 +4963,38 @@ updateCartUI();
         if ((newLogin !== oldLogin || newPass) && !currentPass) return fail('Для смены логина или пароля введите текущий пароль.');
         if (newPass && newPass.length < 6) return fail('Новый пароль должен содержать минимум 6 символов.');
         if (newPass !== repeatPass) return fail('Новый пароль и повтор не совпадают.');
-        if (!window.__ccLegacyBackendDisabled || !window.__ccAuthUserId) return fail('Нет активного соединения с аккаунтом старую базу. Выйдите и войдите снова.');
+        var fbAuth = window.ccFirebaseAuth;
+        var fbUser = fbAuth && fbAuth.currentUser;
+        if (!window.ccFirebaseReady || !window.ccFirestore || !fbUser) return fail('Нет активного входа в аккаунт. Выйдите и войдите снова.');
+        window.__ccAuthUserId = fbUser.uid;
         saveBtn.disabled = true; saveBtn.textContent = 'Сохраняем…';
         try {
-          var auth = window.__ccLegacyBackendDisabled.auth;
-          var sessionResult = await auth.getSession();
-          var sessionUser = sessionResult.data && sessionResult.data.session && sessionResult.data.session.user;
-          if (!sessionUser) throw new Error('Сессия закончилась. Войдите в аккаунт заново.');
           // Проверяем текущий пароль повторным входом до любых изменений.
           if (newLogin !== oldLogin || newPass) {
-            var verified = await auth.signInWithPassword({email: oldLogin + '@users.comcargo.com', password: currentPass});
-            if (verified.error) throw new Error('Текущий пароль введён неверно.');
+            try {
+              var cred = firebase.auth.EmailAuthProvider.credential(oldLogin + '@users.comcargo.com', currentPass);
+              await fbUser.reauthenticateWithCredential(cred);
+            } catch(reauthErr) {
+              throw new Error('Текущий пароль введён неверно.');
+            }
           }
-          if (newPass) {
-            var passUpdate = await auth.updateUser({password:newPass});
-            if (passUpdate.error) throw passUpdate.error;
-          }
+          if (newPass) await fbUser.updatePassword(newPass);
           var loginChanged = newLogin !== oldLogin;
           if (loginChanged) {
-            // Меняем email-идентификатор, сохраняя тот же UUID старую базу.
-            // Поэтому строки профиля и заказов с user_id не теряются и не требуют переноса.
-            var emailUpdate = await auth.updateUser({email:newLogin + '@users.comcargo.com'});
-            if (emailUpdate.error) throw emailUpdate.error;
-            var updatedEmail = emailUpdate.data && emailUpdate.data.user && emailUpdate.data.user.email;
-            if (updatedEmail && updatedEmail.toLowerCase() === (newLogin + '@users.comcargo.com')) {
-              try { localStorage.setItem('cc_user', newLogin); } catch(e){}
-            } else {
-              throw new Error('старую базу принял запрос на смену логина, но требует подтверждение email. Проверьте настройки подтверждения email в старую базу: для внутренних логинов вида @users.comcargo.com подтверждение по почте недоступно. Логин пока оставлен прежним.');
+            try { await fbUser.updateEmail(newLogin + '@users.comcargo.com'); }
+            catch(emailErr) {
+              throw new Error('Не удалось сменить логин: ' + ((emailErr && emailErr.message) || emailErr) + ' Логин оставлен прежним.');
             }
+            try { localStorage.setItem('cc_user', newLogin); } catch(e){}
           }
           var savedLogin = loginChanged ? newLogin : oldLogin;
           var __keptBonus = (typeof window.__ccGetBonus === 'function') ? window.__ccGetBonus() : ((window.__ccUserProfile && window.__ccUserProfile.bonusBonus) || 0);
           var __keptCode = (typeof loadUserProfile === 'function') ? String(loadUserProfile().uniqueCode || '') : '';
           var profile = {name:name, phone:phone, photo:photo, __login:savedLogin, bonusBonus:__keptBonus, uniqueCode:__keptCode};
-          var profileSave = await window.__ccLegacyBackendDisabled.from('cc_profiles').upsert({id:window.__ccAuthUserId, data:profile}, {onConflict:'id'});
-          if (profileSave.error) throw profileSave.error;
+          await window.ccFirestore.collection('cc_profiles').doc(fbUser.uid).set({
+            uid: fbUser.uid, login: savedLogin, data: profile,
+            updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+          }, { merge: true });
           window.__ccUserProfile = profile;
           try {
             localStorage.setItem('cc_user_profile_' + savedLogin, JSON.stringify(profile));
