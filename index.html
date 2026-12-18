@@ -3423,6 +3423,8 @@ updateCartUI();
     el.innerHTML = sorted.map(function(item){
       var o = item.o;
       var realIndex = item.idx;
+      var __orderKey = String(o.__ccRecordKey || o.__ccDbId || o.id || ('i' + realIndex));
+      var __isOpen = !!(window.__ccOpenOrderKeys && window.__ccOpenOrderKeys[__orderKey]);
       var st = o.status || 'Ожидает отправки';
       var sl = st.toLowerCase();
       var isReturnClosed = sl.indexOf('возврат подтвержд') >= 0 || sl.indexOf('закрыт') >= 0;
@@ -3467,8 +3469,8 @@ updateCartUI();
       }
       return '<div class="prod-row" style="flex-direction:column;align-items:stretch;' + (isReturn ? 'background:#fff5f8;border:1.5px solid #f8bbd0;border-radius:12px;padding:12px;margin-bottom:10px;' : '') + '">' +
         '<div class="prod-info" style="width:100%;">' +
-          '<div class="t" style="display:flex;align-items:center;justify-content:space-between;gap:8px;"><span>Заказ #' + (o.id ? String(o.id).slice(-6) : (realIndex+1)) + ' · ' + (o.user || 'гость') + '</span><button type="button" class="admin-btn secondary small cc-order-toggle" aria-expanded="false" style="flex:none;">Открыть ▾</button></div>' +
-          '<div class="cc-order-details" data-order-details="' + realIndex + '" style="display:none;margin-top:10px;">' +
+          '<div class="t" style="display:flex;align-items:center;justify-content:space-between;gap:8px;"><span>Заказ #' + (o.id ? String(o.id).slice(-6) : (realIndex+1)) + ' · ' + (o.user || 'гость') + '</span><button type="button" class="admin-btn secondary small cc-order-toggle" data-okey="' + esc(__orderKey) + '" aria-expanded="' + (__isOpen ? 'true' : 'false') + '" style="flex:none;">' + (__isOpen ? 'Закрыть ▴' : 'Открыть ▾') + '</button></div>' +
+          '<div class="cc-order-details" data-order-details="' + realIndex + '" style="display:' + (__isOpen ? 'block' : 'none') + ';margin-top:10px;">' +
           '<div class="m" style="font-weight:600;color:#333;">👤 ' + (o.buyerName || '—') + ' · 📞 ' + (o.buyerPhone || '—') + '</div>' +
           (function(){
             var __mappedCode = window.__ccUserCodeMap && ((o.__ccUserId && window.__ccUserCodeMap.byId[String(o.__ccUserId)]) || window.__ccUserCodeMap.byLogin[String(o.user || '').trim().toLowerCase()]);
@@ -3536,6 +3538,10 @@ updateCartUI();
         var details = btn.closest('.prod-row').querySelector('.cc-order-details');
         if (!details) return;
         var opening = details.style.display === 'none';
+        // Запоминаем открытые заказы: список перерисовывается автообновлением.
+        window.__ccOpenOrderKeys = window.__ccOpenOrderKeys || {};
+        var __k = btn.getAttribute('data-okey');
+        if (__k) { if (opening) window.__ccOpenOrderKeys[__k] = true; else delete window.__ccOpenOrderKeys[__k]; }
         details.style.display = opening ? 'block' : 'none';
         btn.textContent = opening ? 'Закрыть ▴' : 'Открыть ▾';
         btn.setAttribute('aria-expanded', opening ? 'true' : 'false');
@@ -5094,7 +5100,11 @@ updateCartUI();
           return item;
         }).filter(Boolean);
         var signature = JSON.stringify(fresh);
-        if (signature !== window.__ccAdminOrdersSig) {
+        // Не перерисовываем список, пока администратор печатает в поле заказа:
+        // иначе введённые даты пропадут. Обновимся на следующем цикле.
+        var __ae = document.activeElement;
+        var __typingInOrders = !!(__ae && __ae.tagName === 'INPUT' && __ae.closest && __ae.closest('#adminOrderList'));
+        if (signature !== window.__ccAdminOrdersSig && !__typingInOrders) {
           window.__ccAdminOrdersSig = signature;
           window.__ccOrders = fresh;
           try { localStorage.setItem('cc_orders', signature); } catch(cacheErr){}
