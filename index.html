@@ -1968,7 +1968,7 @@ updateCartUI();
         if (parsed && typeof parsed === 'object') {
           // пустые строки не затирают значения по умолчанию
           Object.keys(parsed).forEach(function(k){
-            if (parsed[k] != null && String(parsed[k]).trim() !== '') {
+            if (parsed[k] != null) {
               base[k] = parsed[k];
             }
           });
@@ -1977,7 +1977,7 @@ updateCartUI();
     } catch(e) {}
     if (window.__ccSettings && typeof window.__ccSettings === 'object') {
       Object.keys(window.__ccSettings).forEach(function(k){
-        if (window.__ccSettings[k] != null && String(window.__ccSettings[k]).trim() !== '') {
+        if (window.__ccSettings[k] != null) {
           base[k] = window.__ccSettings[k];
         }
       });
