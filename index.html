@@ -2623,6 +2623,16 @@ updateCartUI();
         window.__ccFirebaseAdminUid = firebaseUser.uid;
         window.__ccLimitedAdmin = (adminAuthEmail === 'admin@comcargo.shop');
 
+        // Запоминаем админ-сессию и открываем админ-панель (раньше после входа
+        // панель не открывалась, и пользователь оставался на экране входа).
+        try {
+          localStorage.setItem('cc_user', 'admin');
+          localStorage.setItem('cc_role', 'admin');
+          localStorage.setItem('cc_limited_admin_mode', window.__ccLimitedAdmin ? '1' : '0');
+        } catch(e){}
+        if (err) err.classList.remove('show');
+        showAdmin();
+
         // Все заказы администратора загружаются из Firestore.
         window.__ccIsLegacyAdmin = false;
         window.__ccAuthUserId = firebaseUser.uid;
@@ -4040,8 +4050,20 @@ updateCartUI();
       showAdmin();
       (async function(){
         try {
-          if (!window.ccFirebaseAuth || !window.ccFirebaseAuth.currentUser) throw new Error('Firebase admin session missing');
+          if (!window.ccFirebaseAuth) throw new Error('Firebase admin session missing');
+          // Firebase восстанавливает сессию асинхронно: currentUser сразу после
+          // загрузки страницы ещё null, поэтому ждём onAuthStateChanged (до 8 с).
           var fbUser = window.ccFirebaseAuth.currentUser;
+          if (!fbUser) {
+            fbUser = await new Promise(function(resolve){
+              var done = false;
+              var off = null;
+              var finish = function(u){ if (done) return; done = true; try { if (off) off(); } catch(e){} resolve(u || null); };
+              off = window.ccFirebaseAuth.onAuthStateChanged(function(u){ finish(u); });
+              setTimeout(function(){ finish(window.ccFirebaseAuth.currentUser); }, 8000);
+            });
+          }
+          if (!fbUser) throw new Error('Firebase admin session missing');
           var fbToken = await fbUser.getIdTokenResult(true);
           if (!fbToken.claims || fbToken.claims.admin !== true || fbToken.claims.role !== 'admin') throw new Error('Firebase admin claims missing');
           window.__ccIsFirebaseAdmin = true;
@@ -4078,10 +4100,18 @@ updateCartUI();
           if (typeof renderGrid === 'function') renderGrid();
           if (typeof renderAdminProducts === 'function') renderAdminProducts();
         } catch(e) {
-          window.__ccIsFirebaseAdmin = false;
-          window.__ccIsLegacyAdmin = false;
-          try { localStorage.removeItem('cc_user'); localStorage.removeItem('cc_role'); } catch(clearError){}
-          showGuest();
+          console.error('[Com Cargo] Ошибка автовхода администратора:', e && (e.code || e.message) || e);
+          var __adminAuthLost = !!(e && /Firebase admin (session|claims) missing/.test(String(e.message || '')));
+          if (__adminAuthLost) {
+            window.__ccIsFirebaseAdmin = false;
+            window.__ccIsLegacyAdmin = false;
+            try { localStorage.removeItem('cc_user'); localStorage.removeItem('cc_role'); localStorage.removeItem('cc_limited_admin_mode'); } catch(clearError){}
+            showGuest();
+          } else {
+            // Сессия администратора действительна, но не загрузились данные
+            // (сеть, правила Firestore). Не выбрасываем из панели — показываем причину.
+            if (typeof say === 'function') say('Не удалось загрузить данные админ-панели: ' + (e && (e.code || e.message) || e));
+          }
         }
       })();
     } else if (saved && role === 'user') {
