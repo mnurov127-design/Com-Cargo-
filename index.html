@@ -2689,70 +2689,50 @@ updateCartUI();
       }
       return;
     }
-    // Покупатели входят через старую базу Auth. Логин преобразуется во внутренний email.
-    if (!window.__ccLegacyBackendDisabled) {
-      if (err) { err.textContent = 'Нет подключения к старую базу. Проверьте интернет.'; err.classList.add('show'); }
+    // Покупатели входят через Firebase Authentication.
+    if (!window.ccFirebaseReady || !window.ccFirebaseAuth || !window.ccFirestore) {
+      if (err) { err.textContent = 'Firebase не подключён. Проверьте интернет и обновите страницу.'; err.classList.add('show'); }
       return;
     }
     if (err) { err.textContent = 'Выполняется вход…'; err.classList.add('show'); }
     try {
-      var customerAuth = await window.__ccLegacyBackendDisabled.auth.signInWithPassword({
-        email: user + '@users.comcargo.com', password: pass
-      });
-      if (customerAuth.error) throw customerAuth.error;
-      var authUser = customerAuth.data && customerAuth.data.user;
-      if (!authUser) throw new Error('Не удалось получить аккаунт покупателя.');
-      window.__ccAuthUserId = authUser.id;
+      var customerResult = await window.ccFirebaseAuth.signInWithEmailAndPassword(user + '@users.comcargo.com', pass);
+      var authUser = customerResult && customerResult.user;
+      if (!authUser) throw new Error('Firebase не вернул аккаунт покупателя.');
+      window.__ccAuthUserId = authUser.uid;
       window.__ccIsLegacyAdmin = false;
+      window.__ccIsFirebaseAdmin = false;
       window.__ccCustomerOrderSyncReady = false;
       try { localStorage.setItem('cc_user', user); localStorage.setItem('cc_role', 'user'); } catch(e){}
       try { if (typeof cart !== 'undefined') cart = []; if (typeof updateCartUI === 'function') updateCartUI(); } catch(e){}
-      // Открываем магазин сразу после успешной проверки логина/пароля.
+      var profile = {};
+      try {
+        var profileSnap = await window.ccFirestore.collection('cc_profiles').doc(authUser.uid).get();
+        if (profileSnap.exists) {
+          var profileDoc = profileSnap.data() || {};
+          profile = profileDoc.data && typeof profileDoc.data === 'object' ? profileDoc.data : profileDoc;
+        }
+      } catch(profileError) {
+        console.warn('[Com Cargo] Не удалось загрузить профиль из Firestore:', profileError.message || profileError);
+      }
+      profile.__login = user;
+      window.__ccUserProfile = profile;
+      try { localStorage.setItem('cc_user_profile_' + user, JSON.stringify(profile)); } catch(e){}
+      window.__ccOrders = [];
       if (err) err.classList.remove('show');
       showShop(user);
+      if (typeof applyProfileToUI === 'function') applyProfileToUI();
       if (typeof toast === 'function') toast('Добро пожаловать!');
-      // Профиль и история заказов загружаются отдельно и не блокируют вход.
-      (async function(){
-        try {
-          var profResult = await window.__ccLegacyBackendDisabled.from('cc_profiles').select('data').eq('id', authUser.id).maybeSingle();
-          if (profResult.error) throw profResult.error;
-          var prof = profResult.data && profResult.data.data ? profResult.data.data : {};
-          prof.__login = user;
-          window.__ccUserProfile = prof;
-          try { if (typeof window.__ccEnsureUniqueCode === 'function') { window.__ccEnsureUniqueCode(prof, authUser.id); } } catch(eCode2) {}
-          try { localStorage.setItem('cc_user_profile_' + user, JSON.stringify(prof)); } catch(e){}
-          if (typeof applyProfileToUI === 'function') applyProfileToUI();
-        } catch(profileError) {
-          console.warn('[Com Cargo] Не удалось загрузить профиль:', profileError.message || profileError);
-        }
-        try {
-          var orderResult = await window.__ccLegacyBackendDisabled.from('cc_orders').select('id,record_key,data,created_at,user_id').eq('user_id', authUser.id).order('created_at', {ascending:false});
-          if (orderResult.error) throw orderResult.error;
-          var cloudOrders = (orderResult.data || []).map(function(row){
-            var item = row && row.data && typeof row.data === 'object' ? row.data : null;
-            if (!item) return null;
-            item.__ccDbId = row.id; item.__ccRecordKey = row.record_key || String(item.id || row.id); item.__ccUserId = row.user_id || null; if (row.created_at) { item.createdAtIso = row.created_at; item.date = new Date(row.created_at).toLocaleString('ru'); } return item;
-          }).filter(Boolean);
-          window.__ccOrders = cloudOrders;
-          window.__ccCustomerOrderSyncReady = true;
-          if (typeof window.__ccProcessConfirmedBonuses === 'function') {
-            try { await window.__ccProcessConfirmedBonuses(cloudOrders); } catch(bonusSyncError) {
-              console.warn('[Com Cargo] Не удалось проверить бонусы подтверждённых заказов:', bonusSyncError);
-            }
-          }
-          if (typeof startCustomerOrderSync === 'function') startCustomerOrderSync();
-          try { localStorage.setItem('cc_orders', JSON.stringify(cloudOrders)); } catch(e){}
-          if (typeof updateOrdersBadge === 'function') updateOrdersBadge();
-        } catch(orderError) {
-          console.warn('[Com Cargo] Не удалось загрузить заказы:', orderError.message || orderError);
-        }
-      })();
     } catch (authError) {
-      if (err) { err.textContent = (authError && authError.message === 'Invalid login credentials') ? 'Неверный логин или пароль' : ('Ошибка входа: ' + (authError && authError.message ? authError.message : 'попробуйте ещё раз')); err.classList.add('show'); }
+      var code = authError && authError.code ? authError.code : '';
+      var message = (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found')
+        ? 'Неверный логин или пароль'
+        : ('Ошибка входа: ' + (authError && authError.message ? authError.message : 'попробуйте ещё раз'));
+      if (err) { err.textContent = message; err.classList.add('show'); }
     }
   }
 
-  // Защита регистрации от повторных кликов: не создаём несколько запросов Auth одновременно.
+  // Регистрация покупателей через Firebase Authentication и профиль в Firestore.
   var __ccRegisterRequestBusy = false;
   async function doRegister(){
     if (__ccRegisterRequestBusy) return;
@@ -2760,9 +2740,10 @@ updateCartUI();
     var name = (document.getElementById('regName').value || '').trim();
     var pass = (document.getElementById('regPass').value || '').trim();
     var pass2 = (document.getElementById('regPass2').value || '').trim();
+    var phone = (document.getElementById('regHint').value || '').trim();
     var err = document.getElementById('regError');
     function fail(msg){ if (err) { err.textContent = msg; err.classList.add('show'); } }
-    if (!window.__ccLegacyBackendDisabled) return fail('Нет подключения к старую базу. Проверьте интернет.');
+    if (!window.ccFirebaseReady || !window.ccFirebaseAuth || !window.ccFirestore) return fail('Firebase не подключён. Проверьте интернет и обновите страницу.');
     if (!login || login.length < 3) return fail('Логин минимум 3 символа');
     if (!/^[a-z0-9_]+$/.test(login)) return fail('Логин: только латиница, цифры и _');
     if (login === 'admin') return fail('Этот логин занят');
@@ -2771,36 +2752,39 @@ updateCartUI();
     __ccRegisterRequestBusy = true;
     if (err) { err.textContent = 'Создаём аккаунт… Не нажимайте кнопку повторно.'; err.classList.add('show'); }
     try {
-      var result = await window.__ccLegacyBackendDisabled.auth.signUp({
-        email: login + '@users.comcargo.com', password: pass,
-        options: { data: { login: login, full_name: name } }
-      });
-      if (result.error) throw result.error;
-      var authUser = result.data && result.data.user;
-      if (!authUser) throw new Error('старую базу не вернул созданный аккаунт.');
-      if (!result.data.session) throw new Error('Аккаунт создан, но вход не выполнен. Проверьте настройки подтверждения регистрации в старую базу.');
-      window.__ccAuthUserId = authUser.id;
+      var credential = await window.ccFirebaseAuth.createUserWithEmailAndPassword(login + '@users.comcargo.com', pass);
+      var authUser = credential && credential.user;
+      if (!authUser) throw new Error('Firebase не вернул созданный аккаунт.');
+      window.__ccAuthUserId = authUser.uid;
       window.__ccIsLegacyAdmin = false;
-      var __regCode = '';
-      try { __regCode = (typeof window.__ccGenerateCode === 'function') ? await window.__ccGenerateCode() : ''; } catch(eCodeGen) { __regCode = String(Math.floor(10000 + Math.random() * 899999)); }
-      var profile = { name: name, phone: (document.getElementById('regHint').value || '').trim(), photo: '', __login: login, uniqueCode: __regCode };
-      var saveProfile = await window.__ccLegacyBackendDisabled.from('cc_profiles').upsert({ id: authUser.id, data: profile }, { onConflict: 'id' });
-      if (saveProfile.error) throw saveProfile.error;
-      try { localStorage.setItem('cc_user', login); localStorage.setItem('cc_role', 'user'); localStorage.setItem('cc_user_profile_' + login, JSON.stringify(profile)); } catch(e){}
+      window.__ccIsFirebaseAdmin = false;
+      var uniqueCode = String(Math.floor(100000 + Math.random() * 900000));
+      var profile = { name: name, phone: phone, photo: '', __login: login, uniqueCode: uniqueCode };
+      await window.ccFirestore.collection('cc_profiles').doc(authUser.uid).set({
+        uid: authUser.uid,
+        login: login,
+        data: profile,
+        createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+        updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+      }, { merge: true });
+      try {
+        localStorage.setItem('cc_user', login);
+        localStorage.setItem('cc_role', 'user');
+        localStorage.setItem('cc_user_profile_' + login, JSON.stringify(profile));
+      } catch(e){}
       window.__ccUserProfile = profile;
-      try { var __pce = document.getElementById('profUniqueCode'); if (__pce) __pce.textContent = profile.uniqueCode || '—'; } catch(e){}
       window.__ccOrders = [];
-      window.__ccCustomerOrderSyncReady = true;
+      window.__ccCustomerOrderSyncReady = false;
       if (err) err.classList.remove('show');
       showShop(login);
+      if (typeof applyProfileToUI === 'function') applyProfileToUI();
       if (typeof toast === 'function') toast('Регистрация успешна! Добро пожаловать!');
     } catch (e) {
+      var code = e && e.code ? e.code : '';
       var message = e && e.message ? e.message : 'Не удалось зарегистрироваться';
-      if (/already registered|already been registered/i.test(message)) {
-        message = 'Этот логин уже зарегистрирован';
-      } else if (/email rate limit exceeded|rate.?limit/i.test(message)) {
-        message = 'старую базу временно ограничил отправку писем. Не нажимайте регистрацию повторно. Подождите около часа и попробуйте один раз позже. Для постоянного решения настройте SMTP в старую базу: Authentication → SMTP Settings.';
-      }
+      if (code === 'auth/email-already-in-use') message = 'Этот логин уже зарегистрирован';
+      else if (code === 'auth/weak-password') message = 'Пароль должен содержать минимум 6 символов';
+      else if (code === 'auth/invalid-email') message = 'Не удалось создать логин. Проверьте его и попробуйте снова.';
       fail('Ошибка регистрации: ' + message);
     } finally {
       __ccRegisterRequestBusy = false;
@@ -4753,10 +4737,12 @@ updateCartUI();
         errMsg = window.__ccUserProfile.photo ? 'Фото не сохранено (мало места). Имя и телефон сохранены.' : '';
       } catch(e2) {}
     }
-    if (window.__ccLegacyBackendDisabled && window.__ccAuthUserId && !window.__ccIsLegacyAdmin) {
-      var cloudProfile = { name: window.__ccUserProfile.name, phone: window.__ccUserProfile.phone, photo: window.__ccUserProfile.photo, __login: login };
-      window.__ccLegacyBackendDisabled.from('cc_profiles').upsert({ id: window.__ccAuthUserId, data: cloudProfile }, { onConflict: 'id' })
-        .then(function(r){ if (r.error) console.warn('[Com Cargo] Ошибка сохранения профиля:', r.error.message); });
+    if (window.ccFirestore && window.__ccAuthUserId && !window.__ccIsLegacyAdmin && window.ccFirebaseAuth && window.ccFirebaseAuth.currentUser) {
+      var cloudProfile = { name: window.__ccUserProfile.name, phone: window.__ccUserProfile.phone, photo: window.__ccUserProfile.photo, __login: login, uniqueCode: window.__ccUserProfile.uniqueCode || '' };
+      window.ccFirestore.collection('cc_profiles').doc(window.__ccAuthUserId).set({
+        uid: window.__ccAuthUserId, login: login, data: cloudProfile,
+        updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+      }, { merge: true }).catch(function(e){ console.warn('[Com Cargo] Ошибка сохранения профиля в Firestore:', e.message || e); });
     }
     return { ok: ok, error: errMsg };
   }
